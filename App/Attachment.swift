@@ -12,8 +12,8 @@ struct AttachmentRef: Identifiable {
     init?(_ row: ChatRow) {
         guard let body = row.body, let manifest = body.attachment else { return nil }
         self.init(DriveItem(id:manifest.id,kind:body.kind,attachment:manifest),
-                  from:row.message.from,to:row.message.to)
-        if !row.message.retracted { originMessage = row.message.id }
+                  from:row.originalFrom,to:row.originalTo)
+        if !row.message.retracted && !row.projected { originMessage = row.message.id }
     }
 }
 
@@ -72,7 +72,7 @@ struct TaskControls: View {
     }
 }
 
-private struct ExportDocument: UIViewControllerRepresentable {
+struct ExportDocument: UIViewControllerRepresentable {
     let url: URL
     let done: () -> Void
     func makeCoordinator() -> Delegate { Delegate(done) }

@@ -37,14 +37,18 @@ struct DriveView: View {
                                 Text(verbatim:"共 \(sizeText(page.quota_bytes))").foregroundStyle(style.muted)
                             }
                         }
-                        ProgressView(value:Double(max(0,page.quota_bytes - page.available_bytes)),
+                        ProgressView(value:Double(min(page.quota_bytes,page.used_bytes + page.reserved_bytes)),
                                      total:Double(max(1,page.quota_bytes)))
                             .tint(page.quota_bytes > 0 && page.available_bytes == 0 ? style.bad : style.accent)
                         if page.reserved_bytes > 0 { Text("上传占用 \(sizeText(page.reserved_bytes))") }
+                        if let cap = page.chat_quota_bytes, let used = page.chat_bytes {
+                            LabeledContent("聊天记录",value:"\(sizeText(used)) / \(sizeText(cap))")
+                            LabeledContent("文件可用",value:sizeText(page.available_bytes))
+                        }
                         if page.quota_bytes == 0 {
                             Text("未分配容量").foregroundStyle(style.muted)
                         } else if page.available_bytes == 0 {
-                            Label("空间已满",systemImage:"exclamationmark.circle").foregroundStyle(style.bad)
+                            Label("文件空间已满",systemImage:"exclamationmark.circle").foregroundStyle(style.bad)
                         }
                         if page.quota_bytes > 0 {
                             Button("清理聊天附件",systemImage:"trash",role:.destructive) {
@@ -52,6 +56,9 @@ struct DriveView: View {
                             }.buttonStyle(.bordered).disabled(model.cleaning)
                         }
                     }.padding(.vertical,4)
+                    NavigationLink { StorageView(desk:desk,cloud:true) } label: {
+                        Label("存储管理",systemImage:"internaldrive")
+                    }
                 }.listRowBackground(style.panel)
             }
             if let issue = desk.cloudIssue { StatusLine(message:issue) { Task { await desk.refresh() } } }
@@ -222,7 +229,7 @@ struct DriveView: View {
                 VStack(alignment:.leading,spacing:5) {
                     Text(verbatim:item?.attachment.name ?? model.failures[file.id] ?? placeholder(file))
                         .font(.headline).lineLimit(textSize.isAccessibilitySize ? 3 : 2).truncationMode(.middle)
-                    let scope = file.standalone == true ? "云盘" : "聊天"
+                    let scope = file.standalone == true ? "云盘" : "聊天附件"
                     Text(verbatim:"\(scope) · \(sizeText(file.size)) · \(moment(file.created_at))")
                         .font(.subheadline).foregroundStyle(style.muted).lineLimit(2)
                 }.frame(maxWidth:.infinity,alignment:.leading)

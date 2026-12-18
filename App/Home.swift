@@ -322,6 +322,10 @@ struct AccountView: View {
             Section("我的设备") { ForEach(devices) { deviceRow($0) } }
             Section {
                 Button { invite = true } label: { Label("邀请与好友",systemImage:"person.badge.plus") }
+                NavigationLink { StorageView(desk: desk) } label: { Label("存储管理",systemImage:"internaldrive") }
+                if desk.user.history_sync == 1 {
+                    NavigationLink { SecurityView(desk: desk) } label: { Label("账号安全",systemImage:"lock.shield") }
+                }
                 NavigationLink { AppearanceView() } label: { Label("外观",systemImage:"paintpalette") }
                 NavigationLink { ServicesView(desk:desk) } label: { Label("家庭服务",systemImage:"house") }
                 NavigationLink { About() } label: { Label("关于 PaDesk",systemImage:"info.circle") }

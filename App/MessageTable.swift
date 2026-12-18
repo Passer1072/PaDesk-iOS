@@ -163,6 +163,13 @@ private struct Bubble: View {
                     HStack(spacing:4) {
                         Text(verbatim:moment(row.message.created_at))
                         if mine { Text(row.message.read_at == nil ? "已发送" : "已读") }
+                        if row.message.archived == true {
+                            Image(systemName:"checkmark.icloud").accessibilityLabel("云端已同步")
+                        } else if row.message.archive_state == "pending" {
+                            Image(systemName:"icloud.and.arrow.up").accessibilityLabel("待同步")
+                        } else if row.message.archived == false {
+                            Image(systemName:"icloud.slash").accessibilityLabel("仅本机保留")
+                        }
                     }.font(.caption).foregroundStyle(ink.opacity(0.8))
                 }
                 .padding(.horizontal,13).padding(.vertical,10)

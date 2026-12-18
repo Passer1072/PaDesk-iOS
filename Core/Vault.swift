@@ -15,8 +15,9 @@ struct Draft: Codable, Equatable {
 /// All record names except the trust singleton are validated UUIDs. The AAD binds both account
 /// and device as well as the expected file path. Corrupt metadata is never silently replaced.
 actor LocalVault {
-    enum Area: String, CaseIterable { case trust, drafts, hidden, outbox, transfers, friendTargets }
+    enum Area: String, CaseIterable { case trust, drafts, hidden, outbox, transfers, friendTargets, staged }
     nonisolated let files: ArchiveStore
+    nonisolated let chats: ChatDatabase
     private let user, device: String
     private let key: Data
     private let base: URL
@@ -35,6 +36,7 @@ actor LocalVault {
         #endif
         base = dir
         files = try ArchiveStore(base: dir)
+        chats = ChatDatabase(directory: dir, owner: user, device: device, key: key)
         for area in Area.allCases { try Paths.folder(dir.appendingPathComponent(area.rawValue)) }
     }
     private func path(_ area: Area, _ id: String) throws -> (URL, String) {

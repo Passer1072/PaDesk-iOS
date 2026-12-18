@@ -34,7 +34,14 @@ actor ArchiveLink: ArchiveTransport {
         idle?.cancel()
         defer { busy = false }
         do {
-            let link = try await open()
+            let link: RTCLine
+            do { link = try await open() }
+            catch {
+                try Task.checkCancellation()
+                if let unavailable = ArchiveUnavailable(error) { throw unavailable }
+                throw error
+            }
+            try Task.checkCancellation()
             let header = try JSONEncoder().encode(request)
             try link.send(header, on: .archive)
             if let packet { try await link.sendPacket(packet) }

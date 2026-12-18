@@ -2,7 +2,7 @@ import Foundation
 
 /// Tests exchange framed JSON with the parent process. Only the parent can contact its newly
 /// launched loopback server. This target is intentionally excluded from the shipping app.
-actor TestHarness: ControlTransport {
+actor TestHarness: ControlTransport, SmallFileTransport {
     struct Query: Encodable { let method, path: String; let token: String?; let body: Data?; let sha: String? }
     struct Response: Decodable { let status: Int; let body: Data; let sha: String }
 
@@ -10,6 +10,18 @@ actor TestHarness: ControlTransport {
     private(set) var threadReads = 0
     private(set) var grants = 0
     private(set) var signals = 0
+    private(set) var historyFetches = 0
+    private(set) var archives = 0
+    private(set) var sends = 0
+    private(set) var opaqueStarts = 0
+    private(set) var fallbackCalls = 0
+    func smallFile(_ id:String,token:String,packet:Data?,digest:String) async throws -> (Int,Data,String) {
+        fallbackCalls += 1
+        let response = try exchange(Query(method:packet == nil ? "GET" : "PUT",
+                                          path:"/transfers/\(Wire.checked(id))/fallback",
+                                          token:token,body:packet,sha:digest))
+        return (response.status,response.body,response.sha)
+    }
     private func exchange(_ query: Query) throws -> Response {
         let data = try JSONEncoder().encode(query)
         FileHandle.standardOutput.write(data + Data([10]))
@@ -17,10 +29,23 @@ actor TestHarness: ControlTransport {
         return try JSONDecoder().decode(Response.self, from: Data(line.utf8))
     }
     func send(method: String, path: String, token: String?, body: Data?) async throws -> (Int, Data) {
+        if path.hasPrefix("/auth/opaque/"), let body {
+            guard let fields = try JSONSerialization.jsonObject(with:body) as? [String:Any],
+                  fields.keys.allSatisfy({ !["password","new_password","state","key","old_key","legacy_salt"].contains($0) }) else {
+                throw PaError.mismatch
+            }
+            if path.hasSuffix("/start") { opaqueStarts += 1 }
+            if path.hasSuffix("/finish") {
+                guard Set(fields.keys).isSubset(of:["id","proof","recovery"]) else { throw PaError.mismatch }
+            }
+        }
         if path == "/devices" { deviceReads += 1 }
         if path == "/conversations?compact=1" { threadReads += 1 }
         if path.hasPrefix("/transfers/"), path.contains("/direct?") { grants += 1 }
         if path == "/sessions", method == "POST" { signals += 1 }
+        if path == "/history/fetch" { historyFetches += 1 }
+        if path == "/history/batch" { archives += 1 }
+        if path == "/messages", method == "POST" { sends += 1 }
         let response = try exchange(Query(method: method, path: path, token: token, body: body, sha: nil))
         return (response.status, response.body)
     }
@@ -72,6 +97,7 @@ func integration(_ root: URL, extended: Bool) async throws {
     let username = "fixture_one"
     let password = Wire.id()
     let a = try Identity.generate(), b = try Identity.generate()
+    let memberIdentity = try Identity.generate(), memberSecret = Wire.id()
     let owner = try await unauth.signIn(username, password: password, name: "A", code: code, identity: a)
     let second = try await unauth.signIn(username, password: password, name: "B", code: nil, identity: b)
     try expect(owner.device.active && !second.device.active)
@@ -116,7 +142,7 @@ func integration(_ root: URL, extended: Bool) async throws {
         let page = try await bAPI.messages(peer: owner.device.id)
         try expect(index.event_cursor > 0 && page.messages.last?.id == sent.id)
         try await bAPI.markRead([sent.id])
-        let aBroker = DriveBroker(api: aAPI, me: owner.device, identity: a, pins: pins)
+        let aBroker = DriveBroker(api: aAPI, me: owner.device, identity: a, pins: pins, unlock:owner.unlock)
         let bBroker = DriveBroker(api: bAPI, me: me, identity: b, pins: pins)
         guard let (drive, _) = try await aBroker.resolve(prior: nil) else { throw PaError.mismatch }
         guard let (_, missing) = try await aBroker.resolve(prior: drive.fingerprint) else { throw PaError.mismatch }
@@ -133,9 +159,9 @@ func integration(_ root: URL, extended: Bool) async throws {
         try expect(pageA.items.first?.id == file.id && pageA.used_bytes == file.size)
         try await checkHistory(root, sender: owner.device, origin: a, aAPI: aAPI,
                                receiver: me, identity: b, bAPI: bAPI)
-        let c = try Identity.generate()
+        let c = memberIdentity
         let invite = try await aAPI.invite(member: true)
-        let member = try await unauth.signIn("fixture_two", password: Wire.id(), name: "C", code: invite.code, identity: c)
+        let member = try await unauth.signIn("fixture_two", password: memberSecret, name: "C", code: invite.code, identity: c)
         let cAPI = try unauth.authenticated(member.token!)
         try await checkQuotaSync(root, pipe: transport, owner: owner, member: member,
                                  identity: c, api: cAPI)
@@ -153,6 +179,14 @@ func integration(_ root: URL, extended: Bool) async throws {
         try ownGrant.validate(route,sender:owner.device.id,bytes:file.size)
         try await testSameAccountDirect(root,pipe:transport,a:owner.device,identityA:a,aAPI:aAPI,store:store,
                                         b:me,identityB:b,bAPI:bAPI,token:second.token!,file:file,sent:sent)
+        if owner.user.small_file_bytes == SmallFallback.maxBytes {
+            try await fallbackIntegration(root,pipe:transport,from:owner.device.id,to:me.id,aAPI:aAPI,bAPI:bAPI)
+        }
+        if drive.supportsHistory {
+            try await historyIntegration(root,pipe:transport,a:owner.device,identityA:a,aAPI:aAPI,drive:drive,
+                                         b:me,identityB:b,bAPI:bAPI,reader:reader,
+                                         friend:member,identityC:c,cAPI:cAPI)
+        }
         try await testDirectIntegration(root,pipe:transport,
                                         a:me,identityA:b,aAPI:bAPI,tokenA:second.token!,
                                         b:member.device,identityB:c,bAPI:cAPI,tokenB:member.token!)
@@ -181,7 +215,11 @@ func integration(_ root: URL, extended: Bool) async throws {
     try expect(library.items.isEmpty)
     try await aAPI.decide(me.id, .revoke)
     do { _ = try await bAPI.me(); throw PaError.mismatch } catch PaError.api(let status, _) where [401,403].contains(status) {}
-    try await aAPI.logout()
+    if owner.unlock != nil && extended {
+        try await accountIntegration(root,transport:transport,guest:unauth,owner:owner,old:password,
+                                     identity:a,api:aAPI,secondary:b,secondaryID:me.id,
+                                     first:memberIdentity,memberSecret:memberSecret)
+    } else { try await aAPI.logout() }
 }
 
 @MainActor
@@ -198,7 +236,8 @@ private func checkQuotaSync(_ root: URL, pipe: TestHarness, owner: Account, memb
     try expect(initial > 1)
     try await desk.refreshThreads()
     await cloud.open(.all)
-    try expect(cloud.page?.available_bytes == initial)
+    let fileBudget = initial - (member.user.history_sync == 1 ? min(initial/3,500_000_000) : 0)
+    try expect(cloud.page?.available_bytes == fileBudget)
     let chats = await pipe.threadReads
     let version = desk.cloudVersion
     func setQuota(_ bytes: Int, from previous: Int, reset: Bool = false) async throws {
@@ -225,11 +264,11 @@ private func checkQuotaSync(_ root: URL, pipe: TestHarness, owner: Account, memb
     try await desk.readEvents()
     try expect(desk.cloudVersion == version + 2)
     await cloud.open(cloud.scope)
-    try expect(desk.user.quota_bytes == initial && cloud.page?.available_bytes == initial)
+    try expect(desk.user.quota_bytes == initial && cloud.page?.available_bytes == fileBudget)
     let reserved = try await api.reserve(file, to: member.device.id)
     try expect(reserved.state == "uploading")
     await cloud.open(cloud.scope)
-    try expect(cloud.page?.reserved_bytes == 1 && cloud.page?.available_bytes == initial - 1)
+    try expect(cloud.page?.reserved_bytes == 1 && cloud.page?.available_bytes == fileBudget - 1)
     try await api.remove(file.id)
     let finalChats = await pipe.threadReads
     try expect(chats == finalChats)

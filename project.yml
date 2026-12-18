@@ -19,8 +19,8 @@ settings:
     CLANG_ENABLE_OBJC_ARC: YES
     CODE_SIGN_STYLE: Automatic
     GENERATE_INFOPLIST_FILE: NO
-    MARKETING_VERSION: '0.2.7'
-    CURRENT_PROJECT_VERSION: '3'
+    MARKETING_VERSION: '0.2.8'
+    CURRENT_PROJECT_VERSION: '4'
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     PADESK_GROUP: group.com.passer1072.PaDesk
     SUPPORTS_MACCATALYST: NO
@@ -55,6 +55,10 @@ targets:
         embed: true
         codeSign: true
       - sdk: Metal.framework
+      - sdk: libsqlite3.tbd
+      - framework: account/lib/libpadesk_account.a
+        embed: false
+        link: true
 schemes:
   PaDesk:
     build:

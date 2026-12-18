@@ -7,6 +7,10 @@ protocol ControlTransport: Sendable {
     func send(method: String, path: String, token: String?, body: Data?) async throws -> (Int, Data)
 }
 
+protocol SmallFileTransport: Sendable {
+    func smallFile(_ id:String, token:String, packet:Data?, digest:String) async throws -> (Int,Data,String)
+}
+
 /// A bare HTTPS origin. Validate the authority before URL can normalize it,
 /// so display, credential isolation and transport all use the same spelling.
 struct PaCoreOrigin: Equatable, Sendable {
@@ -56,8 +60,9 @@ struct PaCoreOrigin: Equatable, Sendable {
     }
 }
 
-/// Control plane only. Bearer credentials never follow a redirect or enter an SDP/DataChannel.
-final class PaCoreHTTPS: NSObject, ControlTransport, URLSessionTaskDelegate, @unchecked Sendable {
+/// Control traffic and optionally one encrypted small file. Bearer credentials never follow
+/// a redirect or enter an SDP/DataChannel.
+final class PaCoreHTTPS: NSObject, ControlTransport, SmallFileTransport, URLSessionTaskDelegate, @unchecked Sendable {
     let origin: PaCoreOrigin
     private let session: URLSession
 
@@ -84,6 +89,30 @@ final class PaCoreHTTPS: NSObject, ControlTransport, URLSessionTaskDelegate, @un
 
     func cancel() { session.invalidateAndCancel() }
     deinit { session.invalidateAndCancel() }
+
+    func smallFile(_ id:String,token:String,packet:Data?,digest:String) async throws -> (Int,Data,String) {
+        try Task.checkCancellation()
+        guard Wire.isDigest(token), (packet?.count ?? 0) <= SmallFallback.maxBytes + Wire.overhead else {
+            throw PaError.mismatch
+        }
+        let url = try origin.endpoint("/transfers/\(Wire.checked(id))/fallback")
+        var request = URLRequest(url:url)
+        request.httpMethod = packet == nil ? "GET" : "PUT"
+        request.setValue("Bearer \(token)",forHTTPHeaderField:"Authorization")
+        request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
+        request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+        if let packet {
+            guard Wire.isDigest(digest) else { throw PaError.mismatch }
+            request.httpBody = packet
+            request.setValue("application/octet-stream",forHTTPHeaderField:"Content-Type")
+            request.setValue(digest,forHTTPHeaderField:"X-Chunk-SHA256")
+        }
+        let (data,response) = try await session.data(for:request,delegate:self)
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse, http.url == url, !(300..<400).contains(http.statusCode),
+              data.count <= SmallFallback.maxBytes + Wire.overhead else { throw PaError.mismatch }
+        return (http.statusCode,data,http.value(forHTTPHeaderField:"X-Chunk-SHA256") ?? "")
+    }
 
     func send(method: String, path: String, token: String?, body: Data?) async throws -> (Int, Data) {
         let url = try origin.endpoint(path)
@@ -125,8 +154,27 @@ struct API: Sendable {
         return API(transport, token: token)
     }
 
+    func exchangeSmall(_ file:Manifest,kind:Kind?,index:Int,advertised:Int?,packet:Data?) async throws -> Data {
+        try Task.checkCancellation()
+        guard let token, Wire.isDigest(token), let http = transport as? any SmallFileTransport,
+              SmallFallback.eligible(file,kind:kind,index:index,advertised:advertised)
+        else { throw PaError.noAccess }
+        let expected = file.size + Wire.overhead
+        guard packet == nil || packet?.count == expected else { throw PaError.mismatch }
+        let response = try await http.smallFile(file.id,token:token,packet:packet,digest:packet.map(Crypto.digest) ?? "")
+        try Task.checkCancellation()
+        guard (200...299).contains(response.0) else { throw PaError.api(response.0,"archive") }
+        if packet != nil {
+            guard try Wire.decode(ActionOK.self,response.1).ok else { throw PaError.mismatch }
+            return Data()
+        }
+        guard response.1.count == expected, Wire.isDigest(response.2), Crypto.digest(response.1) == response.2
+        else { throw PaError.mismatch }
+        return response.1
+    }
+
     private struct Failure: Decodable { let error: String }
-    private func call<T: Decodable>(_ method: String, _ path: String, _ body: Data? = nil) async throws -> T {
+    func call<T: Decodable>(_ method: String, _ path: String, _ body: Data? = nil) async throws -> T {
         try Task.checkCancellation()
         guard (body?.count ?? 0) <= 8 * 1024 * 1024 else { throw PaError.invalid("消息过长") }
         let (status, data) = try await transport.send(method: method, path: path, token: token, body: body)
@@ -138,14 +186,14 @@ struct API: Sendable {
         }
         return try Wire.decode(T.self, data)
     }
-    private func post<P: Encodable, T: Decodable>(_ path: String, _ payload: P) async throws -> T {
+    func post<P: Encodable, T: Decodable>(_ path: String, _ payload: P) async throws -> T {
         // These routes take no argument. Do not leave an unread "{}" on an HTTP/1.x connection.
         if payload is Empty { return try await call("POST", path) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         return try await call("POST", path, encoder.encode(payload))
     }
-    private func action<P: Encodable>(_ path: String, _ payload: P) async throws {
+    func action<P: Encodable>(_ path: String, _ payload: P) async throws {
         let reply: ActionOK = try await post(path, payload)
         guard reply.ok else { throw PaError.invalid("PaCore 未确认此操作") }
     }
@@ -171,6 +219,15 @@ struct API: Sendable {
         try identity.validate()
         let key = identity.publicKey.base64EncodedString()
         let challenge: Challenge = try await post("/auth/challenge", ["public_key":key])
+        if challenge.opaque != nil || challenge.required == true {
+            let request = try await accountProof(username: username, password: password, newPassword: nil,
+                                                 challenge: challenge, name: name, identity: identity, code: code)
+            var reply: Account = try await post("/auth/opaque/finish", request.finish)
+            try reply.validate(name: username, identity: identity)
+            guard let token = reply.token, Wire.isDigest(token) else { throw PaError.mismatch }
+            reply.unlock = request.key
+            return reply
+        }
         let credentials = Credentials(username: username.lowercased(), password: password, name: name,
                                       platform: "ios", public_key: key, challenge_id: challenge.id,
                                       proof: try identity.proof(challenge), code: code)
@@ -182,16 +239,17 @@ struct API: Sendable {
 
     func me() async throws -> Account { try await call("GET", "/auth/me") }
     func logout() async throws { try await action("/auth/logout", Empty()) }
-    func heartbeat(fileDirect: Bool = false) async throws {
+    func heartbeat(fileDirect: Bool = false, historyDirect: Bool = false) async throws {
         var features = ["chat","files","remote-viewer-v1"]
         if fileDirect { features.append(FileWire.capability) }
+        if historyDirect { features.append("history-direct-v1") }
         try await action("/devices/heartbeat", ["capabilities":features])
     }
     func devices() async throws -> [Device] {
         let page: DevicePage = try await call("GET", "/devices")
         return page.devices
     }
-    enum Decision: String { case approve, revoke }
+    enum Decision: String { case approve, revoke, logout }
     func decide(_ id: String, _ decision: Decision) async throws {
         try await action("/devices/\(Wire.checked(id))/\(decision.rawValue)", Empty())
     }
@@ -203,8 +261,8 @@ struct API: Sendable {
     }
     func accept(_ code: String) async throws { try await action("/contacts/accept", ["code":code]) }
     func unlink(_ id: String) async throws { try await delete("/contacts/\(Wire.checked(id))") }
-    func threads() async throws -> Threads {
-        try await call("GET", "/conversations?compact=1")
+    func threads(history: Bool = false) async throws -> Threads {
+        try await call("GET", "/conversations?compact=1" + (history ? "&history=1" : ""))
     }
     func renameFriend(_ id: String, alias: String) async throws {
         guard alias.unicodeScalars.count <= 40, alias.rangeOfCharacter(from: .controlCharacters) == nil
@@ -230,7 +288,70 @@ struct API: Sendable {
     func messages(peer: String, before: Int = 0) async throws -> MessagePage {
         try await call("GET", "/messages?peer=\(Wire.checked(peer))&before=\(max(0,before))&limit=40")
     }
-    func message(_ id: String) async throws -> Message { try await call("GET", "/messages/\(Wire.checked(id))") }
+    func message(_ id: String, history: Bool = false) async throws -> Message {
+        try await call("GET", "/messages/\(Wire.checked(id))" + (history ? "?history=1" : ""))
+    }
+    func historyKey(_ target: HistoryTarget) async throws {
+        try await action("/history/key", ["key_id": Wire.checked(target.key_id), "public_key": target.public_key])
+    }
+    func historyPending(before: Int = 0) async throws -> MessagePage {
+        try await call("GET", "/history/pending?before=\(max(0,before))&limit=24")
+    }
+    struct HistoryResult: Decodable { let id, owner, status: String }
+    struct BatchReply: Decodable {
+        let ok, chat_paused: Bool
+        let chat_bytes, chat_count, history_revision: Int
+        var results: [HistoryResult]?
+    }
+    func historyBatch(_ entries: [HistoryEntry]) async throws -> BatchReply {
+        guard (1...48).contains(entries.count) else { throw PaError.mismatch }
+        let reply: BatchReply = try await post("/history/batch", ["entries":entries])
+        guard reply.ok else { throw PaError.mismatch }
+        if let results = reply.results {
+            let expected = Set(entries.map { $0.id + "/" + $0.owner })
+            guard results.count == entries.count, Set(results.map { $0.id + "/" + $0.owner }) == expected,
+                  results.allSatisfy({ ["pending","rolled","cleared","withdrawn","archived"].contains($0.status) })
+            else { throw PaError.mismatch }
+        }
+        return reply
+    }
+    func historyIndex(peer: String?, before: Int = 0, cloud: Bool = false) async throws -> HistoryIndex {
+        guard peer != nil || cloud else { throw PaError.mismatch }
+        let address = try peer.map { "peer=\(try Wire.checked($0))&" } ?? ""
+        let path = "/history/index?\(address)before=\(max(before,0))&limit=40" + (cloud ? "&scope=cloud" : "")
+        return try await call("GET", path)
+    }
+    func historyFetch(_ ids: [String]) async throws -> MessagePage {
+        guard (1...40).contains(ids.count), ids.allSatisfy(Wire.validID), Set(ids).count == ids.count else {
+            throw PaError.mismatch
+        }
+        return try await post("/history/fetch", ["ids":ids])
+    }
+    func historyUsage() async throws -> HistoryUsage { try await call("GET", "/history/usage") }
+    func historyQuota(bytes: Int, reset: Bool) async throws -> HistoryPreview {
+        struct Request: Encodable { let chat_quota_bytes: Int; let reset: Bool }
+        guard (0...500_000_000).contains(bytes) else { throw PaError.invalid("同步预留不可超过 500 MB") }
+        return try await post("/history/quota/preview", Request(chat_quota_bytes: bytes, reset: reset))
+    }
+    func historyClear(_ scope: HistoryScope) async throws -> HistoryPreview {
+        guard scope.peer.map(Wire.validID) ?? true, scope.ids?.allSatisfy(Wire.validID) ?? true,
+              scope.ids?.isEmpty != true, scope.since ?? 0 < scope.until ?? Int.max else { throw PaError.mismatch }
+        return try await post("/history/cleanup/preview", scope)
+    }
+    func historyConfirm(_ preview: HistoryPreview, quota: Bool) async throws {
+        guard !preview.code.isEmpty, preview.count >= 0, preview.bytes >= 0,
+              !quota || preview.chat_quota_bytes != nil else { throw PaError.mismatch }
+        try await action(quota ? "/history/quota/confirm" : "/history/cleanup/confirm", ["code":preview.code])
+    }
+    func historyPeer(_ peer: String) async throws {
+        let valid: ActionOK = try await call("GET", "/history/peer/\(Wire.checked(peer))")
+        guard valid.ok else { throw PaError.mismatch }
+    }
+    func historySignal(id: String, to: String, encrypted: String) async throws {
+        guard !encrypted.isEmpty, encrypted.utf8.count <= 110_000 else { throw PaError.mismatch }
+        try await action("/sessions", ["id":Wire.checked(id),"to":Wire.checked(to),
+                                       "kind":"history","payload":encrypted])
+    }
     func markRead(_ ids: [String]) async throws {
         guard (1...50).contains(ids.count), ids.allSatisfy(Wire.validID) else { throw PaError.mismatch }
         try await action("/messages/read", ["ids":ids])

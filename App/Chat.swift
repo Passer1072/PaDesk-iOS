@@ -21,7 +21,6 @@ struct Chat: View {
     @State private var choosingRemote = false
     @State private var sending = false
     @State private var transfer: TransferJob?
-    @State private var batch: ImportBatch?
     @State private var importing = false
     @State private var localError: String?
     @FocusState private var focused: Bool
@@ -29,6 +28,7 @@ struct Chat: View {
     private var peer: Device { desk.peers[model.peer.id] ?? model.peer }
     private var compact: Bool { verticalSize == .compact || textSize.isAccessibilitySize }
     private var draft: Draft { desk.draft(peer.id) }
+    private var staged: [StagedAttachment] { desk.queue.drafts(for:peer) }
     private var outgoing: [TransferJob] {
         desk.queue.jobs.filter { $0.ticket.message?.to == peer.id && $0.phase != .done }
     }
@@ -43,7 +43,11 @@ struct Chat: View {
             }
             if searching {
                 HStack {
-                    TextField("搜索已加载消息",text:$model.query).textFieldStyle(.roundedBorder)
+                    TextField("搜索本机聊天记录",text:$model.query).textFieldStyle(.roundedBorder)
+                        .task(id:model.query) {
+                            do { try await Task.sleep(for:.milliseconds(250)) } catch { return }
+                            await model.searchLocal()
+                        }
                         .autocorrectionDisabled().submitLabel(.search)
                     Button(action:endSearch) {
                         Image(systemName:"xmark.circle.fill").iconButton("取消搜索")
@@ -88,7 +92,6 @@ struct Chat: View {
             AttachmentView(desk:desk,file:AttachmentRef(job.ticket.item,from:job.ticket.sender,to:job.ticket.recipient))
         }
         .sheet(isPresented:$voice) { VoiceComposer(desk:desk,peer:peer).presentationDetents([.medium,.large]) }
-        .sheet(item:$batch) { ConfirmImport(desk:desk,batch:$0,target:.peer(peer)) }
         .sheet(isPresented:Binding(get:{ selectedForward != nil },set:{ if !$0 { selectedForward = nil } })) {
             if let selectedForward { ForwardPicker(desk:desk,content:selectedForward) }
         }
@@ -222,27 +225,36 @@ struct Chat: View {
                     }
                 }.padding(.leading,12)
             }
+            if !staged.isEmpty {
+                StagedTray(desk:desk,device:peer,attachments:staged,sending:sending).id(peer.id)
+            }
             HStack(alignment:.bottom,spacing:2) {
-                ImportMenu(desk:desk,target:.peer(peer))
-                TextField("消息",text:Binding(get:{ draft.text },set:{ value in
-                    var edited = desk.draft(peer.id)
+                ImportMenu(desk:desk,target:.peer(peer),paste:receive).id(peer.id).disabled(sending || importing)
+                ComposerField(value:Binding(get:{ draft.text },set:{ value in
+                    var edited = desk.draft(model.peer.id)
                     edited.text = value
-                    desk.changeDraft(peer.id,edited)
-                }),axis:.vertical).lineLimit(1...(compact ? 2 : 4)).focused($focused).padding(.horizontal,11).padding(.vertical,10)
-                    .background(style.paper,in:RoundedRectangle(cornerRadius:style.radius))
-                    .contextMenu {
-                        PasteButton(supportedContentTypes:[.data,.fileURL],payloadAction:receive)
+                    desk.changeDraft(model.peer.id,edited)
+                }),focus:$focused,lines:compact ? 2 : 4,accept:receive)
+                .id(peer.id)
+                .overlay(alignment:.topLeading) {
+                    if draft.text.isEmpty && !focused {
+                        Text(staged.isEmpty ? "消息" : "添加附言").foregroundStyle(style.muted)
+                            .lineLimit(1).padding(.horizontal,11).padding(.vertical,10).allowsHitTesting(false)
                     }
-                if draft.text.isEmpty {
+                }
+                .background(style.paper,in:RoundedRectangle(cornerRadius:style.radius))
+                if draft.text.isEmpty && staged.isEmpty {
                     Button { focused = false; voice = true } label: {
                         Image(systemName:"mic").font(.title3).iconButton("录制语音")
                     }
                 }
-                if !compact || !draft.text.isEmpty {
+                if !compact || !draft.text.isEmpty || !staged.isEmpty {
                     Button(action:submit) {
                         Image(systemName:"arrow.up.circle.fill").font(.title).iconButton("发送")
                     }
-                    .disabled(draft.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || sending)
+                    .disabled((draft.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && staged.isEmpty)
+                              || sending || importing || desk.queue.preparing > 0 ||
+                              staged.contains { desk.queue.editing.contains($0.id) })
                 }
             }
         }.padding(.horizontal,6).padding(.vertical,6).background(style.panel)
@@ -250,23 +262,23 @@ struct Chat: View {
 
     private func submit() {
         guard !sending, desk.selectedPeer == peer.id else { return }
-        let target = peer.id, message = draft
+        let recipient = peer, message = draft, files = staged
         sending = true
         Task {
             defer { sending = false }
-            do { try await desk.send(message,to:target,clear:true) } catch { localError = friendly(error) }
+            do { try await desk.submit(message,attachments:files,to:recipient) }
+            catch { localError = friendly(error) }
         }
     }
     private func receive(_ providers:[NSItemProvider]) {
         guard !importing, !providers.isEmpty else { return }
         importing = true
-        let target = peer.id
+        let target = peer
         Task {
             defer { importing = false }
             do {
                 let received = try await TemporaryImports.dropped(providers)
-                guard desk.selectedPeer == target else { received.release(); return }
-                batch = received
+                try await desk.stage(received,for:target)
             } catch { localError = friendly(error) }
         }
     }

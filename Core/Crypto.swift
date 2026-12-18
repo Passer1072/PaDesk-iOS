@@ -9,6 +9,17 @@ enum Crypto {
     static func start() { _ = initialized }
 
     static func randomKey() -> Data { Data(random(32)) }
+    static func epoch(owner: String, id: String, secret: String, key: Data) throws -> Data {
+        start()
+        guard key.count == 32 else { throw PaError.mismatch }
+        _ = try Wire.b64(secret, length: 32)
+        var material = Array("padesk/epoch/v1:\(try Wire.checked(owner)):\(try Wire.checked(id)):\(secret)".utf8)
+        var value = [UInt8](repeating: 0, count: 32), raw = Array(key)
+        let length = material.count
+        defer { sodium_memzero(&raw, 32); sodium_memzero(&material, length); sodium_memzero(&value, 32) }
+        guard crypto_generichash(&value, 32, material, UInt64(length), raw, 32) == 0 else { throw PaError.mismatch }
+        return Data(value)
+    }
     private static func random(_ count: Int) -> [UInt8] {
         start()
         var bytes = [UInt8](repeating: 0, count: count)
@@ -159,10 +170,48 @@ struct Identity: Codable {
     }
 
     func read(_ message: Message, me: String, peer: Device) throws -> Payload {
-        guard try message.peer(me) == peer.id, !message.retracted else { throw PaError.mismatch }
+        guard try message.peer(me) == peer.id, !message.retracted, message.history == nil else { throw PaError.mismatch }
         let body = try open(Payload.self, packet: message.body, peerKey: peer.public_key)
         try body.validate(message)
         return body
+    }
+
+    /// Backfill never serializes the decoded Payload again. Preserve unknown fields from newer clients.
+    func archive(_ message: Message, me: Device, peer: Device, targets: [HistoryTarget],
+                 local: ChatRow? = nil) throws -> [HistoryEntry] {
+        guard message.history == nil, !message.retracted, me.active, peer.active,
+              me.public_key == publicKey.base64EncodedString(), try message.peer(me.id) == peer.id,
+              !targets.isEmpty, targets.count <= 2 else { throw PaError.mismatch }
+        var raw: Data
+        if message.body.isEmpty {
+            guard message.delivery_expired == true, let local, let payload = local.body,
+                  !local.projected, !local.message.retracted, local.imported != true,
+                  local.id == message.id, local.message.seq == message.seq, message.seq > 0,
+                  local.message.created_at == message.created_at, local.originalFrom == message.from,
+                  local.originalTo == message.to, local.message.transfer_id == message.transfer_id
+            else { throw PaError.mismatch }
+            try payload.validate(message)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.withoutEscapingSlashes]
+            raw = try encoder.encode(payload)
+        } else {
+            // A present but unreadable packet must never be papered over with a different local copy.
+            raw = try Crypto.unbox(message.body, peer: Wire.b64(peer.public_key, length: 32), secret: secret)
+        }
+        defer { raw.resetBytes(in: 0..<raw.count) }
+        try Wire.decode(Payload.self, raw).validate(message)
+        return try targets.map { target in
+            let owner = try Wire.checked(target.owner), keyID = try Wire.checked(target.key_id)
+            guard owner == me.user_id || (message.from == me.id && owner == peer.user_id) else {
+                throw PaError.mismatch
+            }
+            var wrapper = Data(#"{"v":1,"kind":"chat-history","owner":"\#(owner)","key_id":"\#(keyID)","author":"\#(try Wire.checked(me.id))","message":"#.utf8)
+            wrapper.append(raw)
+            wrapper.append(125)
+            defer { wrapper.resetBytes(in: 0..<wrapper.count) }
+            return HistoryEntry(id: message.id, owner: owner, key_id: keyID,
+                                body: try Crypto.box(wrapper, peer: Wire.b64(target.public_key, length: 32), secret: secret))
+        }
     }
 }
 

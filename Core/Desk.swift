@@ -71,6 +71,8 @@ final class Desk {
     let identity: Identity
     let vault: LocalVault
     let queue: TransferQueue
+    let historySync: HistorySync
+    let historyDirect: DirectHistory?
     private(set) var peers: [String: Device] = [:]
     private(set) var threads: [Conversation] = []
     private var friendTargets = FriendTargets()
@@ -94,6 +96,7 @@ final class Desk {
     @ObservationIgnored private var foreground = false
     @ObservationIgnored private var stopped = false
     @ObservationIgnored private var trust = LocalTrust()
+    @ObservationIgnored private var unlock: RecoveryKey?
     @ObservationIgnored private var eventCursor: Int?
     @ObservationIgnored private var heartbeatAt = 0
     @ObservationIgnored private var keyCheckAt = 0
@@ -111,20 +114,32 @@ final class Desk {
     @ObservationIgnored private var longPoll = true
 
     init(account: Account, api: API, identity: Identity, vault: LocalVault, link: any ArchiveTransport,
-         directFactory: FileTransportFactory? = nil) {
+         directFactory: FileTransportFactory? = nil, historyFactory: FileTransportFactory? = nil) {
         me = account.device
+        unlock = account.unlock
         user = account.user
         self.api = api
         self.identity = identity
         self.vault = vault
+        historySync = HistorySync(api: api, store:vault.chats)
+        historyDirect = historyFactory.map {
+            DirectHistory(me:account.device,identity:identity,api:api,store:vault.chats,factory:$0)
+        }
         queue = TransferQueue(me:account.device,identity:identity,api:api,vault:vault,
-                              link:link,directFactory:directFactory)
+                              link:link,directFactory:directFactory,smallFileBytes:account.user.small_file_bytes)
         queue.finished = { [weak self] message in
             guard let self else { return }
             cloudVersion += 1
             if let message { Task { await self.accept(message) } }
         }
         queue.failed = { [weak self] error in self?.handle(error, visible: false) }
+        historySync.onError = { [weak self] error in self?.handle(error, visible: false) }
+        historySync.onStored = { [weak self] ids in await self?.history?.refreshCached(ids) }
+        historyDirect?.onError = { [weak self] error in self?.handle(error, visible:false) }
+        historySync.fill = { [weak self] index, peer in
+            guard let self, self.foreground, self.historySync.enabled else { return [] }
+            return try await self.historyDirect?.fetch(index,peer:peer) ?? []
+        }
     }
 
     var own: [Device] { ordered.filter { $0.user_id == user.id } }
@@ -172,6 +187,7 @@ final class Desk {
     func start() {
         guard !stopped, polling == nil else { return }
         foreground = true
+        historySync.setActive(true)
         history?.foreground(true)
         polling = Task { [weak self] in
             var initial = true
@@ -181,7 +197,8 @@ final class Desk {
                 do {
                     try await restore()
                     if initial || Wire.now - heartbeatAt >= 25 {
-                        try await api.heartbeat(fileDirect:queue.direct != nil)
+                        try await api.heartbeat(fileDirect:queue.direct != nil,
+                                                historyDirect:historyDirect != nil && (user.history_sync == 1 || historySync.enabled))
                         try await refreshDevices()
                         try await refreshThreads()
                         heartbeatAt = Wire.now
@@ -193,7 +210,7 @@ final class Desk {
                     status = nil
                     if initial {
                         queue.setActive(true)
-                        if let history, !history.loaded { await history.load() }
+                        if let history { await history.load() }
                     }
                     if initial || Wire.now - lastMailAttempt >= 10 { flushOutbox() }
                     initial = false
@@ -204,6 +221,7 @@ final class Desk {
                     online = false
                     heartbeatAt = 0
                     queue.direct?.disconnect()
+                    historyDirect?.disconnect()
                     status = friendly(error)
                     verifyRemote?([:])
                     handle(error, visible: false)
@@ -229,6 +247,8 @@ final class Desk {
         mailing = nil
         deviceRefresh?.cancel()
         history?.foreground(false)
+        historySync.setActive(false)
+        historyDirect?.disconnect()
         queue.setActive(false)
         saveDrafts()
         verifyRemote?([:])
@@ -239,6 +259,10 @@ final class Desk {
         pause()
         queue.shutdown()
         driveKey = nil
+        unlock = nil
+        historySync.lock()
+        history?.foreground(false)
+        history = nil
         invalidated = nil
         signal = nil
         verifyRemote = nil
@@ -271,7 +295,7 @@ final class Desk {
     func refreshThreads() async throws {
         threadGeneration += 1
         let generation = threadGeneration
-        let update = try await api.threads()
+        let update = try await api.threads(history: historySync.enabled)
         guard generation == threadGeneration, !stopped else { return }
         guard update.event_cursor >= 0, Set(update.conversations.map(\.id)).count == update.conversations.count
         else { throw PaError.mismatch }
@@ -306,6 +330,7 @@ final class Desk {
             if trusted != trust { try await vault.save(trusted, .trust, "account") }
             try Task.checkCancellation()
             trust = trusted
+            let historyOnline = Set(peers.values.filter { DirectHistory.eligible($0,me:self.me) }.map(\.id))
             me = current
             peers = devices
             let previous = friendTargets.saved
@@ -315,6 +340,10 @@ final class Desk {
             if let selectedPeer, devices[selectedPeer]?.active != true { closeHistory() }
             verifyRemote?(devices)
             await syncDrive()
+            if let history, historySync.enabled,
+               devices.values.contains(where: { DirectHistory.eligible($0,me:self.me) && !historyOnline.contains($0.id) }) {
+                history.retryMissing()
+            }
         }
         deviceRefresh = task
         defer { if deviceRefresh == task { deviceRefresh = nil } }
@@ -326,11 +355,13 @@ final class Desk {
         refreshingDrive = true
         defer { refreshingDrive = false }
         keyCheckAt = Wire.now
-        let broker = DriveBroker(api: api, me: me, identity: identity, pins: trust.pins)
+        let broker = DriveBroker(api: api, me: me, identity: identity, pins: trust.pins, unlock: unlock)
         do {
             guard let (key, missing) = try await broker.resolve(prior: trust.drive) else {
                 driveKey = nil
                 queue.drive = nil
+                historySync.lock()
+                historyDirect?.disconnect()
                 cloudIssue = "等待另一台已批准设备同步云盘密钥"
                 return
             }
@@ -343,14 +374,21 @@ final class Desk {
             }
             guard !stopped else { return }
             driveKey = key
+            unlock = nil
             queue.drive = key
             cloudIssue = nil
             if !missing.isEmpty { try await broker.provision(key, missing: missing, devices: Array(peers.values)) }
+            let changed = historySync.context?.drive?.currentID != key.currentID
+            try await historySync.enable(ChatContext(me: me, identity: identity, roster: peers, drive: key))
+            if historySync.enabled && foreground { historyDirect?.update(peers) } else { historyDirect?.disconnect() }
+            if changed, historySync.enabled, let history { Task { await history.load() } }
         } catch {
             if Task.isCancelled { return }
             if error as? PaError == .mismatch {
                 driveKey = nil
                 queue.drive = nil
+                historySync.lock()
+                historyDirect?.disconnect()
             }
             cloudIssue = friendly(error)
             handle(error, visible: false)
@@ -360,12 +398,21 @@ final class Desk {
     /// Keep the account summary aligned with the validated server page.
     /// No extra control request is needed when the drive isn't being viewed.
     func applyUsage(_ page: DrivePage) throws {
+        let cap = page.file_quota_bytes ?? page.quota_bytes
+        let used = page.file_used_bytes ?? page.used_bytes
         guard page.user.id == user.id, page.user.username == user.username, page.user.role == user.role,
               page.user.quota_bytes == page.quota_bytes, page.user.used_bytes == page.used_bytes,
-              page.used_bytes >= 0, page.reserved_bytes >= 0, page.quota_bytes >= 0,
-              page.available_bytes == max(0, max(0, page.quota_bytes - page.used_bytes) - page.reserved_bytes)
+              cap >= 0, used >= 0, used <= page.used_bytes, page.reserved_bytes >= 0, page.quota_bytes >= 0,
+              cap <= page.quota_bytes, page.used_bytes - used == (page.chat_bytes ?? 0),
+              page.available_bytes == max(0, max(0, cap - used) - page.reserved_bytes)
         else { throw PaError.mismatch }
         if user != page.user { user = page.user }
+    }
+
+    func changedStorage() {
+        cloudVersion += 1
+        historySync.retry()
+        if let history { Task { await history.load() } }
     }
 
     func readEvents() async throws {
@@ -383,7 +430,7 @@ final class Desk {
         else { throw PaError.mismatch }
         if page.events.isEmpty { return }
         if page.events.contains(where: { $0.type == "device" }) { try await refreshDevices() }
-        var compact = false, quotaChanged = false
+        var compact = false, quotaChanged = false, timelineChanged = false, migrate = false
         for event in page.events {
             try Task.checkCancellation()
             // DriveView observes cloudVersion. Reload once per page, even if
@@ -391,29 +438,59 @@ final class Desk {
             if event.type == "quota" {
                 guard event.id == me.id, event.peer == me.id else { throw PaError.mismatch }
                 quotaChanged = true
+                migrate = true
+                continue
+            }
+            if event.type == "history_clear" {
+                guard event.id == user.id, event.peer == me.id else { throw PaError.mismatch }
+                quotaChanged = true
+                timelineChanged = history != nil
+                migrate = true
+                continue
+            }
+            if event.type == "history" {
+                compact = true
+                if history?.peer.id == event.peer { timelineChanged = true }
                 continue
             }
             if event.type == "signal" {
                 var incoming = event
-                if incoming.signal == nil, queue.direct?.eligible(event.peer) == true {
+                if incoming.signal == nil, queue.direct?.eligible(event.peer) == true || historyDirect?.eligible(event.peer) == true {
                     incoming.signal = try? await api.signal(event.id)
                 }
                 if let envelope = incoming.signal, envelope.kind == "files" {
                     queue.direct?.receive(incoming,envelope:envelope)
+                } else if let envelope = incoming.signal, envelope.kind == "history" {
+                    historyDirect?.receive(incoming,envelope:envelope)
                 } else {
                     await signal?(incoming)
                 }
                 continue
             }
             if event.type == "retract" { queue.direct?.retract(event.id) }
+            if event.type == "message" { migrate = true }
             compact = true
-            if let history, history.peer.id == event.peer, ["message","read","retract"].contains(event.type) {
+            if let history, history.peer.id == event.peer, ["message","read","retract"].contains(event.type),
+               event.type == "message" || history.rows.contains(where: { $0.id == event.id }) {
+                if event.type == "message", historySync.enabled { timelineChanged = true; continue }
                 do { try await history.update(event.id, event: event.type) }
                 catch PaError.api(404, _) { continue }
                 catch PaError.api(403, _) { continue }
+            } else if event.type == "retract" || event.type == "read" {
+                if let local = try await vault.chats.row(event.id), try local.message.peer(me.id) == event.peer {
+                    let old = local.message
+                    let retracted = old.retracted || event.type == "retract"
+                    let row = IndexRow(id: old.id, seq: old.seq, from: old.from, to: old.to,
+                                       created_at: old.created_at, transfer_id: old.transfer_id,
+                                       read_at: old.read_at ?? Wire.now, retracted: retracted,
+                                       archived: !retracted && old.archived == true, available: !retracted)
+                    _ = try await vault.chats.reconcile([row], expected: vault.chats.generation)
+                }
             }
         }
         if compact { try await refreshThreads() }
+        if migrate { historySync.retry() }
+        if timelineChanged, let history { Task { await history.load() } }
         if quotaChanged { cloudVersion += 1 }
         eventCursor = page.cursor
     }
@@ -472,7 +549,7 @@ final class Desk {
         if selectedPeer == id, history?.peer.id == id { history?.foreground(foreground); return }
         history?.foreground(false)
         selectedPeer = id
-        let model = History(me: me, peer: target, api: api, identity: identity, vault: vault)
+        let model = History(me: me, peer: target, api: api, identity: identity, vault: vault, sync: historySync)
         model.onError = { [weak self] error in self?.handle(error, visible: false) }
         history = model
         model.foreground(foreground)
@@ -509,6 +586,19 @@ final class Desk {
     private func persist(_ id: String, _ draft: Draft) async throws {
         if draft.empty { try await vault.remove(.drafts, id) }
         else { try await vault.save(draft, .drafts, id) }
+    }
+
+    func submit(_ caption: Draft, attachments: [StagedAttachment], to peer: Device) async throws {
+        guard !stopped, selectedPeer == peer.id, let current = peers[peer.id], current.active,
+              current.user_id == peer.user_id, current.public_key == peer.public_key,
+              attachments.allSatisfy({ $0.matches(peer) }), Set(attachments.map(\.id)).count == attachments.count
+        else { throw PaError.invalid("目标会话已切换，请在原会话重新发送") }
+        if attachments.isEmpty { try await send(caption,to:peer.id,clear:true); return }
+        for (index,attachment) in attachments.enumerated() {
+            try Task.checkCancellation()
+            try await queue.enqueueDraft(attachment,to:peer,caption:index == 0 ? caption : Draft())
+            if index == 0, draft(peer.id) == caption { changeDraft(peer.id,Draft()) }
+        }
     }
 
     func send(_ draft: Draft, to peerID: String, clear: Bool = false) async throws {
@@ -562,8 +652,13 @@ final class Desk {
         }
     }
     private func accept(_ message: Message) async {
+        historySync.retry()
         do {
             if let history, message.to == history.peer.id { try await history.insert([message]) }
+            else if let peer = peers[message.to], message.from == me.id, !message.retracted {
+                let body = try identity.read(message, me: me.id, peer: peer)
+                _ = try await vault.chats.merge([ChatRow(message: message.metadata(), body: body)])
+            }
             try await refreshThreads()
         } catch { handle(error, visible: false) }
     }

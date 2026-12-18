@@ -194,6 +194,7 @@ private struct ApprovalWait: View {
                         .background(style.selected, in: RoundedRectangle(cornerRadius: 14))
                     if let notice = access.notice { StatusLine(message: notice) }
                     Button("已批准，刷新") { Task { await access.checkApproval() } }.buttonStyle(PrimaryAction())
+                    if access.pendingRecovery { RecoveryPanel() }
                     Button("退出登录", role: .destructive) { access.signOut() }.frame(maxWidth: .infinity, minHeight: 44)
                 }.padding(24).frame(maxWidth: 500)
             }

@@ -1,6 +1,23 @@
 import Foundation
 import Observation
 
+/// A composer draft has neither an outbound message nor a published drive entry. It is kept
+/// outside the transfer queue until the user presses Send in this exact conversation.
+struct StagedAttachment: Codable, Identifiable, Equatable {
+    let item: DriveItem
+    let peer, owner, publicKey: String
+    let order: Int
+    var id: String { item.id }
+    func matches(_ recipient: Device) -> Bool {
+        peer == recipient.id && owner == recipient.user_id && publicKey == recipient.public_key
+    }
+    func validate(me: Device) throws {
+        guard peer != me.id, Wire.validID(peer), Wire.validID(owner), order >= 0 else { throw PaError.mismatch }
+        _ = try Wire.b64(publicKey,length:32)
+        try item.validate(id:id)
+    }
+}
+
 struct Ticket: Codable, Identifiable {
     let upload: Bool
     let sender, recipient: String
@@ -83,6 +100,9 @@ final class TransferQueue {
     @ObservationIgnored private let identity: Identity
     @ObservationIgnored private var runner: Task<Void, Never>?
     private(set) var jobs: [TransferJob] = []
+    private(set) var staged = [StagedAttachment]()
+    private(set) var editing = Set<String>()
+    @ObservationIgnored private var nextOrder = 0
     private(set) var current: String?
     private(set) var preparing = 0
     var quotaFull = false
@@ -94,18 +114,23 @@ final class TransferQueue {
     @ObservationIgnored private var peers: [String: Device] = [:]
 
     init(me: Device, identity: Identity, api: API, vault: LocalVault, link: any ArchiveTransport,
-         directFactory: FileTransportFactory? = nil) {
+         directFactory: FileTransportFactory? = nil, smallFileBytes: Int? = nil) {
         self.me = me
         self.api = api
         self.vault = vault
         self.identity = identity
         files = vault.files
         direct = directFactory.map { DirectFiles(me:me,identity:identity,api:api,store:vault.files,factory:$0) }
-        pipe = TransferPipeline(api: api, link: link, store: vault.files)
+        pipe = TransferPipeline(api: api, link: link, store: vault.files, smallFileBytes:smallFileBytes)
     }
 
     func restore() async throws {
         let saved = try await vault.list(Ticket.self, .transfers)
+        var drafts = try await vault.list(StagedAttachment.self,.staged)
+        // A crash can occur after a queued transfer has been persisted but before its draft
+        // metadata was removed. Prefer the paused transfer, never enqueue that draft a second time.
+        for id in saved.keys where drafts.removeValue(forKey:id) != nil { try await vault.remove(.staged,id) }
+        let attachments = drafts
         let files = self.files
         let device = me
         try await offload {
@@ -114,9 +139,15 @@ final class TransferQueue {
                 try ticket.validate(me: device)
             }
             try files.prunePreviews()
-            try files.pruneOrphans(keep: Set(saved.keys))
+            for (id, attachment) in attachments {
+                guard id == attachment.id else { throw PaError.mismatch }
+                try attachment.validate(me:device)
+            }
+            try files.pruneOrphans(keep: Set(saved.keys).union(attachments.keys))
         }
         jobs = saved.values.sorted(by: { $0.created > $1.created }).map { TransferJob($0, restored: true) }
+        staged = attachments.values.sorted { $0.order < $1.order }
+        nextOrder = staged.last?.order ?? 0
     }
 
     func devices(_ approved: [String:Device]) {
@@ -156,6 +187,65 @@ final class TransferQueue {
     func find(_ id: String?) -> TransferJob? {
         guard let id else { return nil }
         return jobs.first { $0.id == id }
+    }
+
+    func drafts(for peer: Device) -> [StagedAttachment] { staged.filter { $0.matches(peer) } }
+
+    func stage(for peer: Device, source: @escaping @Sendable (ArchiveStore,String) throws -> Manifest) async throws {
+        try checkTarget(peer)
+        guard !closed, foreground, nextOrder < Int.max else { throw CancellationError() }
+        nextOrder += 1
+        let order = nextOrder, id = Wire.id(), files = self.files
+        preparing += 1
+        defer { preparing -= 1 }
+        do {
+            let file = try await offload { try source(files,id) }
+            try Task.checkCancellation()
+            guard !closed, foreground, file.id == id else { throw CancellationError() }
+            try checkTarget(peer)
+            let kind = file.isFolder ? Kind.folder : Kind.classify(URL(fileURLWithPath:file.name))
+            let value = StagedAttachment(item:DriveItem(id:id,kind:kind,attachment:file),peer:peer.id,
+                                         owner:peer.user_id,publicKey:peer.public_key,order:order)
+            try value.validate(me:me)
+            try await vault.save(value,.staged,id)
+            staged.append(value)
+            staged.sort { $0.order < $1.order }
+        } catch { try? files.remove(id); throw error }
+    }
+
+    func discardDraft(_ item: StagedAttachment, peer: Device) async throws {
+        guard !closed, item.matches(peer), staged.contains(item), editing.insert(item.id).inserted else {
+            throw PaError.mismatch
+        }
+        defer { editing.remove(item.id) }
+        try await vault.remove(.staged,item.id)
+        staged.removeAll { $0.id == item.id }
+        let files = self.files
+        try await offload { try files.remove(item.id) }
+    }
+
+    func enqueueDraft(_ draft: StagedAttachment, to peer: Device, caption: Draft) async throws {
+        try checkTarget(peer)
+        guard let drive, drive.owner == me.user_id else { throw PaError.invalid("等待可信设备同步云盘密钥") }
+        guard !closed, foreground, draft.matches(peer), staged.contains(draft), editing.insert(draft.id).inserted else {
+            throw PaError.mismatch
+        }
+        defer { editing.remove(draft.id) }
+        let sender = me.id, identity = self.identity
+        let ticket = try await offload {
+            let payload = Payload(id:Wire.id(),from:sender,to:peer.id,kind:draft.item.kind,text:caption.text,
+                                  reply_to:caption.reply,quote:caption.quote,attachment:draft.item.attachment)
+            let packet = try identity.seal(payload,peerKey:peer.public_key)
+            let outgoing = API.Outbound(id:payload.id,to:peer.id,body:packet,transfer_id:draft.id)
+            return Ticket(upload:true,sender:sender,recipient:peer.id,item:draft.item,
+                          message:outgoing,entry:try drive.seal(draft.item))
+        }
+        try checkTarget(peer)
+        guard !closed, foreground else { throw CancellationError() }
+        try await add(ticket)
+        staged.removeAll { $0.id == draft.id }
+        do { try await vault.remove(.staged,draft.id) }
+        catch { failed?(error) }
     }
 
     /// Source access and snapshotting run outside the main actor. The upload target was fixed
@@ -279,12 +369,15 @@ final class TransferQueue {
             try Task.checkCancellation()
             var delivered: Message?
             if ticket.upload {
-                guard let drive, let entry = ticket.entry, entry.key_id == drive.id else {
+                guard let drive, var entry = ticket.entry, drive.knows(entry.key_id) else {
                     throw PaError.invalid("请等待云盘密钥同步")
+                }
+                if entry.key_id != drive.currentID {
+                    entry = try drive.seal(drive.open(entry, expected: entry.id))
                 }
                 if ticket.message != nil && peers[ticket.recipient]?.active != true { throw PaError.mismatch }
                 job.phase = .uploading
-                try await pipe.upload(ticket.file, sender: ticket.sender, to: ticket.recipient, progress: update)
+                try await pipe.upload(ticket.file,sender:ticket.sender,to:ticket.recipient,kind:ticket.item.kind,progress:update)
                 job.phase = .committing
                 try await drive.publish(entry, api: api)
                 if let message = ticket.message {
@@ -299,7 +392,7 @@ final class TransferQueue {
                 let onPeer: TransferPipeline.Progress = { [weak self] bytes in
                     await self?.directProgress(job.id,bytes)
                 }
-                try await pipe.download(ticket.file,sender:ticket.sender,to:ticket.recipient,
+                try await pipe.download(ticket.file,sender:ticket.sender,to:ticket.recipient,kind:ticket.item.kind,
                                         message:ticket.sourceMessage,direct:direct,
                                         peerProgress:onPeer,progress:update)
             }

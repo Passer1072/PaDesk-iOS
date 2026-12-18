@@ -6,11 +6,68 @@ struct ArchiveStore {
     let base: URL
     private var packets: URL { base.appendingPathComponent("Packets", isDirectory: true) }
     private var previews: URL { base.appendingPathComponent("Preview", isDirectory: true) }
+    private var backups: URL { base.appendingPathComponent("Backups", isDirectory: true) }
 
     init(base: URL) throws {
         self.base = base
         try Paths.folder(packets)
         try Paths.folder(previews)
+        try Paths.folder(backups)
+    }
+
+    struct Backup: Identifiable {
+        let id: String
+        let url: URL
+        let bytes, created: Int
+    }
+    struct Usage {
+        var media = 0, files = 0, pending = 0, previewBytes = 0
+        var backups = [Backup]()
+        var backupBytes: Int { backups.reduce(0) { $0 + $1.bytes } }
+    }
+    func backupURL(_ id: String) throws -> URL {
+        backups.appendingPathComponent(try Wire.checked(id)).appendingPathExtension("padesk-backup")
+    }
+    func removeBackup(_ file: Backup) throws {
+        guard file.url == (try backupURL(file.id)) else { throw PaError.mismatch }
+        try FileManager.default.removeItem(at:file.url)
+    }
+
+    /// Count only content under this device's protected container. Never enumerate external exports.
+    func usage(_ jobs: [Ticket], drafts: [StagedAttachment] = []) throws -> Usage {
+        let fm = FileManager.default
+        func bytes(_ directory: URL) throws -> Int {
+            var total = 0
+            guard let enumerator = fm.enumerator(at:directory,includingPropertiesForKeys:[.fileSizeKey,.isRegularFileKey]) else {
+                return 0
+            }
+            for case let file as URL in enumerator {
+                try Task.checkCancellation()
+                guard let meta = try? file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
+                      meta.isRegularFile == true, meta.isSymbolicLink != true else { continue }
+                total += meta.fileSize ?? 0
+            }
+            return total
+        }
+        var totals = Usage()
+        totals.previewBytes = try bytes(previews)
+        for draft in drafts { totals.pending += try bytes(directory(draft.id)) }
+        for ticket in jobs {
+            let size = try bytes(directory(ticket.id))
+            if !ticket.completed { totals.pending += size }
+            else if [.image,.video,.voice].contains(ticket.item.kind) { totals.media += size }
+            else { totals.files += size }
+        }
+        for url in try fm.contentsOfDirectory(at:backups,includingPropertiesForKeys:nil) {
+            let id = url.deletingPathExtension().lastPathComponent
+            guard Wire.validID(id), try url == backupURL(id) else { continue }
+            let meta = try url.resourceValues(forKeys:[.creationDateKey,.fileSizeKey,.isRegularFileKey,.isSymbolicLinkKey])
+            guard meta.isRegularFile == true, meta.isSymbolicLink != true else { continue }
+            totals.backups.append(Backup(id:id,url:url,bytes:meta.fileSize ?? 0,
+                                         created:Int(meta.creationDate?.timeIntervalSince1970 ?? 0)))
+        }
+        totals.backups.sort { $0.created > $1.created }
+        return totals
     }
 
     private func directory(_ id: String) throws -> URL {

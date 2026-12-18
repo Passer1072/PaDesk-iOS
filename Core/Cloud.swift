@@ -122,12 +122,14 @@ final class Cloud {
             return
         }
         guard file.has_entry == false, let messageID = file.message_id,
-              file.from == desk.me.id, let peer = desk.peers[file.to], peer.active else {
+              (file.from == desk.me.id || desk.historySync.enabled), let peer = desk.peers[file.to], peer.active else {
             throw PaError.invalid("请从原发送设备读取此旧归档")
         }
-        let message = try await desk.api.message(messageID)
-        let payload = try desk.identity.read(message, me: desk.me.id, peer: peer)
-        guard message.id == messageID, let attachment = payload.attachment, attachment.id == file.id
+        let message = try await desk.api.message(messageID, history: desk.historySync.enabled)
+        let payload = try desk.historySync.context?.read(message, peer: peer)
+            ?? desk.identity.read(message, me: desk.me.id, peer: peer)
+        guard message.id == messageID, payload.from == file.from, payload.to == file.to,
+              let attachment = payload.attachment, attachment.id == file.id
         else { throw PaError.mismatch }
         let item = DriveItem(id: file.id, kind: payload.kind, attachment: attachment)
         entries[file.id] = item

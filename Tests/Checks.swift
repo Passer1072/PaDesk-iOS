@@ -193,12 +193,16 @@ struct Checks {
             try Paths.folder(root)
             defer { try? FileManager.default.removeItem(at: root) }
             if CommandLine.arguments.contains("--integration") {
-                try await integration(root, extended: CommandLine.arguments.contains("--v11"))
+                if CommandLine.arguments.contains("--migration") { try await migrationIntegration() }
+                else { try await integration(root, extended: CommandLine.arguments.contains("--v11")) }
                 print("OK integration")
             } else {
                 try testOrigins()
                 print("PASS canonical HTTPS origins + scoped sessions, identities and storage")
                 try testCrypto()
+                try await testChatStorage(root)
+                try await testComposer(root)
+                try await testSmallFallback(root)
                 try await testFriends(root)
                 print("PASS account friends + stale replies + coalesced selections + device events + legacy local targets")
                 let chat = CleanupSelection.scope(.chat).confirmationText(count: 4, bytes: 1048581)

@@ -21,7 +21,7 @@ struct DeviceDetails: View {
     private var guidance: String {
         if own { return "批准新设备前请核对指纹。远程控制仅限同账号设备，每次都要在被控端同意。" }
         let scope = device.account_friend == true
-            ? "好友、备注、置顶和上次使用的好友设备随账号同步。聊天记录和草稿按设备保留。"
+            ? "好友、备注、置顶和上次使用的好友设备随账号同步。草稿和待发送任务保留在本机。"
             : "当前核心按设备配对。"
         return scope + "备注仅自己可见。文件直连需两台设备单独授权。好友无法远控或访问你的云盘。"
     }
@@ -29,7 +29,8 @@ struct DeviceDetails: View {
         case allowFiles = "允许与此设备共享直连地址？"
         case stopFiles = "撤销此设备的直连许可？"
         case approve = "批准这台设备？"
-        case revoke = "永久撤销这台设备？"
+        case logout = "让这台设备下线？"
+        case revoke = "删除这台设备的授权？"
         case unlink = "断开这台好友设备？"
         case remove = "解除双方所有设备的好友关系？"
         var id: String { rawValue }
@@ -37,9 +38,10 @@ struct DeviceDetails: View {
             switch self {
             case .allowFiles: return "仅在双方确认后，两台设备才能为附件直传交换局域网和公网候选地址。请先核对公钥指纹。此操作不会授予云盘或远控权限。"
             case .stopFiles: return "本机立即停止与此设备的直传。只要归档还可读，下载将继续从家庭服务器取回。对方已获知的地址无法收回。"
-            case .approve: return "这台设备将可访问账号云盘、收发消息和发起同账号远控申请。"
+            case .approve: return "这台设备将可访问账号云盘和已同步的聊天记录、收发消息并发起同账号远控申请。"
                 + (synced ? "已添加的好友会同步到此设备。" : "") + "核对公钥指纹后再批准。"
-            case .revoke: return "此设备的登录立即失效，原密钥无法再登录。已经保存的本机副本不会消失。"
+            case .logout: return "结束这台设备上的会话，保留设备授权。它可以重新登录。"
+            case .revoke: return "立即结束登录并删除授权。重新接入需要再次批准。已保存的本机副本会保留。"
             case .unlink: return accountFriend
                 ? "这台好友设备将与本账号的全部设备断开。其他好友设备和已归档文件保留。重新配对需要新的好友码。"
                 : "只断开当前两台设备的联系，其他配对和归档保留。"
@@ -51,7 +53,8 @@ struct DeviceDetails: View {
             case .allowFiles: return "已核对，允许"
             case .stopFiles: return "撤销许可"
             case .approve: return "已核对，批准"
-            case .revoke: return "永久撤销"
+            case .logout: return "确认下线"
+            case .revoke: return "删除授权"
             case .unlink: return "确认解绑"
             case .remove: return "删除好友"
             }
@@ -63,7 +66,7 @@ struct DeviceDetails: View {
                 identity
                 if own && device.status == "pending" {
                     Section {
-                        Text("请与待批准设备逐组核对指纹。批准后它可访问你的云盘。").foregroundStyle(style.warning)
+                        Text("请与待批准设备逐组核对指纹。批准后它可访问你的云盘和已同步的聊天记录。").foregroundStyle(style.warning)
                         Button("批准设备") { risk = .approve }
                         Button("拒绝并撤销", role:.destructive) { risk = .revoke }
                     }.listRowBackground(style.panel)
@@ -97,7 +100,10 @@ struct DeviceDetails: View {
                     }
                     Section {
                         if own && device.id != desk.me.id {
-                            Button("撤销设备",role:.destructive) { risk = .revoke }
+                            if desk.user.history_sync == 1 {
+                                Button("远程下线") { risk = .logout }
+                            }
+                            Button("删除设备授权",role:.destructive) { risk = .revoke }
                         } else if accountOnly {
                             Button("删除好友",role:.destructive) { risk = .remove }
                         } else if !own {
@@ -177,8 +183,14 @@ struct DeviceDetails: View {
                     try await desk.setFileConsent(fresh,allow:decision == .allowFiles)
                     dismiss()
                     return
+                case .logout:
+                    guard own, device.id != desk.me.id, fresh.active else { throw PaError.mismatch }
+                    desk.queue.direct?.block(device.id)
+                    desk.historyDirect?.block(device.id)
+                    try await desk.api.decide(device.id,.logout)
                 case .revoke:
                     desk.queue.direct?.block(device.id)
+                    desk.historyDirect?.block(device.id)
                     try await desk.api.decide(device.id,.revoke)
                 case .unlink:
                     desk.queue.direct?.block(device.id)

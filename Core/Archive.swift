@@ -1,5 +1,40 @@
 import Foundation
 
+/// A network error before any archive command was sent. A missing acknowledgement after a PUT
+/// is deliberately not converted to this type. Retry then checks the server's received bitmap.
+struct ArchiveUnavailable: Error {
+    let reason: PaError
+    init?(_ error: Error) {
+        if let known = error as? PaError {
+            switch known {
+            case .timedOut, .disconnected: reason = known
+            case .api(let code,_) where [502,503,504].contains(code): reason = .disconnected
+            default: return nil
+            }
+        } else if let network = error as? URLError,
+                  [.timedOut,.cannotConnectToHost,.networkConnectionLost,.notConnectedToInternet].contains(network.code) {
+            reason = network.code == .timedOut ? .timedOut : .disconnected
+        } else { return nil }
+    }
+}
+
+enum SmallFallback {
+    static let maxBytes = 2_000_000
+    private static let video: Set<String> = [
+        "mp4","mov","m4v","mkv","webm","avi","3gp","3g2","wmv","mpeg","mpg","mpe","m2ts","mts",
+        "ts","mxf","flv","f4v","asf","rm","rmvb","vob","ogv","m3u8","m4s","hevc","h264","h265","qt","dv"
+    ]
+    static func eligible(_ file:Manifest,kind:Kind?,index:Int,advertised:Int?) -> Bool {
+        guard advertised == maxBytes, index == 0, file.chunks == 1, (1...maxBytes).contains(file.size),
+              kind != .video, Wire.validID(file.id) else { return false }
+        func isVideo(_ name: String) -> Bool {
+            let ext = (name as NSString).pathExtension.lowercased()
+            return video.contains(ext) || Kind.classify(URL(fileURLWithPath:name)) == .video
+        }
+        return !isVideo(file.name) && !file.entries.contains { !$0.dir && isVideo($0.path) }
+    }
+}
+
 struct ArchiveRequest: Codable {
     let op, path, sha: String
     let size: Int
@@ -77,8 +112,9 @@ struct TransferPipeline: Sendable {
     let api: API
     let link: any ArchiveTransport
     let store: ArchiveStore
+    var smallFileBytes: Int?
 
-    func upload(_ file: Manifest, sender: String, to: String, progress: Progress) async throws {
+    func upload(_ file: Manifest, sender: String, to: String, kind: Kind? = nil, progress: Progress) async throws {
         try file.validate()
         var remote = try await api.reserve(file, to: to)
         try remote.validate(file, sender: sender, recipient: to)
@@ -90,7 +126,15 @@ struct TransferPipeline: Sendable {
             try Task.checkCancellation()
             let packet = try store.authenticatedPacket(file, index: i)
             let request = try ArchiveRequest(id: file.id, index: i, packet: packet)
-            let reply = try await link.exchange(request, packet: packet, expected: 0)
+            let reply: Data
+            do { reply = try await link.exchange(request, packet: packet, expected: 0) }
+            catch let unavailable as ArchiveUnavailable {
+                try Task.checkCancellation()
+                guard SmallFallback.eligible(file,kind:kind,index:i,advertised:smallFileBytes) else {
+                    throw unavailable.reason
+                }
+                reply = try await api.exchangeSmall(file,kind:kind,index:i,advertised:smallFileBytes,packet:packet)
+            }
             guard reply.isEmpty else { throw PaError.mismatch }
             done += try file.length(at: i)
             await progress(done)
@@ -101,7 +145,7 @@ struct TransferPipeline: Sendable {
         guard remote.state == "committed" else { throw PaError.mismatch }
     }
 
-    func download(_ file: Manifest, sender: String, to: String,
+    func download(_ file: Manifest, sender: String, to: String, kind: Kind? = nil,
                   message: String? = nil, direct: DirectFiles? = nil,
                   peerProgress: Progress? = nil, progress: Progress) async throws {
         try file.validate()
@@ -118,7 +162,7 @@ struct TransferPipeline: Sendable {
                 try Task.checkCancellation()
                 let length = try file.length(at: i)
                 if !store.hasPacket(file, index: i) {
-                    if try await readBlock(file,index:i,length:length,direct:direct,sid:sid) {
+                    if try await readBlock(file,index:i,length:length,kind:kind,direct:direct,sid:sid) {
                         fromPeer += length
                         await peerProgress?(fromPeer)
                     }
@@ -135,7 +179,7 @@ struct TransferPipeline: Sendable {
         try store.verify(file)
     }
 
-    private func readBlock(_ file: Manifest, index: Int, length: Int,
+    private func readBlock(_ file: Manifest, index: Int, length: Int, kind: Kind?,
                            direct: DirectFiles?, sid: String?) async throws -> Bool {
         // Never suspend the first archive GET for ICE. A closed, expired or
         // unauthenticated peer contributes no data to the persistent bitmap.
@@ -155,11 +199,17 @@ struct TransferPipeline: Sendable {
             // A network error can leave the peer as the only available path.
             // Never use the peer to override a denied, missing or invalid file.
             try Task.checkCancellation()
-            guard let failure = error as? PaError, !failure.permanent, let sid,
-                  let alternate = await direct?.fetch(sid,index:index,bytes:length) else { throw error }
+            let unavailable = error as? ArchiveUnavailable
+            guard let failure = unavailable?.reason ?? (error as? PaError), !failure.permanent else { throw error }
+            if let sid, let alternate = await direct?.fetch(sid,index:index,bytes:length) {
+                try Task.checkCancellation()
+                try store.receive(alternate,manifest:file,index:index)
+                return true
+            }
             try Task.checkCancellation()
-            try store.receive(alternate,manifest:file,index:index)
-            return true
+            guard unavailable != nil, SmallFallback.eligible(file,kind:kind,index:index,advertised:smallFileBytes)
+            else { throw failure }
+            packet = try await api.exchangeSmall(file,kind:kind,index:index,advertised:smallFileBytes,packet:nil)
         }
         try Task.checkCancellation()
         try store.receive(packet,manifest:file,index:index)

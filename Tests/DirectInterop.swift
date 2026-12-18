@@ -65,7 +65,7 @@ private final class TestPipe: FileTransport, @unchecked Sendable {
     func send(_ frame: FileFrame) async throws {
         guard open else { throw PaError.disconnected }
         var value = frame
-        if requester {
+        if requester && !frame.binary {
             let index = try FileReader.requestedIndex(frame)
             lock.withLock { signs.append(index) }
         } else if frame.binary {
@@ -92,6 +92,51 @@ private final class TestPipe: FileTransport, @unchecked Sendable {
         incoming.finish()
         outgoing.finish()
     }
+}
+
+@MainActor
+func testHistoryChannel(a: Device, identityA: Identity, aAPI: API, aStore: ChatDatabase,
+                        b: Device, identityB: Identity, bAPI: API, bStore: ChatDatabase, index: [IndexRow]) async throws {
+    let (up,down) = TestPipe.pair(.normal)
+    let server = DirectHistory(me:a,identity:identityA,api:aAPI,store:aStore) { requester in
+        guard !requester else { throw PaError.mismatch }
+        return up
+    }
+    let client = DirectHistory(me:b,identity:identityB,api:bAPI,store:bStore) { requester in
+        guard requester else { throw PaError.mismatch }
+        return down
+    }
+    server.update(Dictionary(uniqueKeysWithValues:try await aAPI.devices().map { ($0.id,$0) }))
+    client.update(Dictionary(uniqueKeysWithValues:try await bAPI.devices().map { ($0.id,$0) }))
+    try expect(server.eligible(b.id) && client.eligible(a.id))
+    let peer = try index[0].packet.peer(b.id)
+    try expect(!server.eligible(peer) && !client.eligible(peer))
+    var left = try await aAPI.threads().event_cursor
+    var right = try await bAPI.threads().event_cursor
+    var pumped = Set<String>()
+    var result: [ChatRow]?
+    let reader = Task { result = try await client.fetch(index,peer:peer) }
+    defer { reader.cancel(); server.disconnect(); client.disconnect() }
+    for _ in 0..<150 where result == nil {
+        for (api,cursor,target) in [(aAPI,left,server),(bAPI,right,client)] {
+            let page = try await api.events(after:cursor,waitMS:0)
+            for event in page.events where event.type == "signal" {
+                let signal: SessionSignal
+                if let inline = event.signal { signal = inline }
+                else { signal = try await api.signal(event.id) }
+                try expect(signal.kind == "history")
+                pumped.insert(signal.id)
+                target.receive(event,envelope:signal)
+                target.receive(event,envelope:signal)
+            }
+            if target === server { left = page.cursor } else { right = page.cursor }
+        }
+        try await Task.sleep(for:.milliseconds(20))
+    }
+    guard let result else { throw PaError.timedOut }
+    try expect(pumped.count >= 4 && Set(result.map(\.id)) == Set(index.map(\.id)))
+    try expect(result.allSatisfy { $0.body != nil && $0.message.archived == false })
+    _ = try await bStore.merge(result)
 }
 
 @MainActor

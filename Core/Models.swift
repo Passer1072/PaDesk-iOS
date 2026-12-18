@@ -77,6 +77,9 @@ enum Wire {
 struct User: Codable, Equatable, Identifiable {
     let id, username, role: String
     let quota_bytes, used_bytes: Int
+    var history_sync, chat_bytes, chat_count, chat_quota_bytes, file_quota_bytes: Int?
+    var chat_paused: Bool?
+    var small_file_bytes: Int?
 }
 
 struct Device: Codable, Equatable, Identifiable {
@@ -89,6 +92,7 @@ struct Device: Codable, Equatable, Identifiable {
     var direct_requested: Bool?
     var account_friend: Bool?
     var friend_last: Bool?
+    var history_public_key, history_key_id: String?
     var requested: Bool { direct_requested ?? direct_allowed ?? false }
     var active: Bool { status == "active" }
     var fingerprint: String { (try? Crypto.fingerprint(public_key)) ?? "无效公钥" }
@@ -104,10 +108,12 @@ struct Device: Codable, Equatable, Identifiable {
 }
 
 struct Account: Codable {
+    enum CodingKeys: String, CodingKey { case user,device,token,expires_at }
     let user: User
     let device: Device
     let token: String?
     let expires_at: Int
+    var unlock: RecoveryKey?
     func validate(name: String, identity: Identity, prior: Device? = nil) throws {
         try device.validate()
         guard user.username.lowercased() == name.lowercased(), user.username == device.username,
@@ -118,14 +124,18 @@ struct Account: Codable {
     }
 }
 
-struct Challenge: Decodable { let id, box: String }
+struct Challenge: Decodable {
+    let id, box: String
+    var opaque: Int?
+    var required: Bool?
+}
 struct Invite: Decodable, Identifiable {
     let code: String
     let expires_at: Int
     var id: String { code }
 }
 struct ActionOK: Decodable { let ok: Bool }
-struct DevicePage: Decodable { let devices: [Device] }
+struct DevicePage: Decodable { let devices: [Device]; var history_sync: Int? }
 struct Threads: Decodable {
     let conversations: [Conversation]
     let event_cursor: Int
@@ -156,6 +166,11 @@ struct Message: Codable, Identifiable, Equatable {
     let created_at: Int
     let read_at: Int?
     let retracted: Bool
+    var archived: Bool?
+    var history: HistoryEnvelope?
+    var targets: [HistoryTarget]?
+    var archive_state, original_from, original_to: String?
+    var delivery_expired: Bool?
     func peer(_ me: String) throws -> String {
         guard Wire.validID(id), from == me || to == me else { throw PaError.mismatch }
         return try Wire.checked(from == me ? to : from)

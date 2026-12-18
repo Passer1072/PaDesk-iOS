@@ -6,6 +6,7 @@ import WebRTC
 final class FileRTC: NSObject, FileTransport, @unchecked Sendable {
     private let pc: RTCPeerConnection
     private let requester: Bool
+    private let history: Bool
     private let input: AsyncThrowingStream<FileFrame, Error>.Continuation
     let frames: AsyncThrowingStream<FileFrame, Error>
     private let gate = NSLock()
@@ -17,8 +18,9 @@ final class FileRTC: NSObject, FileTransport, @unchecked Sendable {
     private var complete = false
     private var sentEnd = false
 
-    init(requester: Bool) throws {
+    init(requester: Bool, history: Bool = false) throws {
         self.requester = requester
+        self.history = history
         let config = RTCConfiguration()
         config.iceServers = [RTCIceServer(urlStrings:["stun:stun.cloudflare.com:3478"])]
         config.sdpSemantics = .unifiedPlan
@@ -31,7 +33,8 @@ final class FileRTC: NSObject, FileTransport, @unchecked Sendable {
             let options = RTCDataChannelConfiguration()
             options.isOrdered = true
             options.isNegotiated = false
-            guard let dc = connection.dataChannel(forLabel:FileWire.label,configuration:options) else {
+            guard let dc = connection.dataChannel(forLabel:history ? DirectHistory.label : FileWire.label,
+                                                   configuration:options) else {
                 connection.close()
                 throw PaError.disconnected
             }
@@ -39,7 +42,8 @@ final class FileRTC: NSObject, FileTransport, @unchecked Sendable {
         }
         // 257 frames cover the largest encrypted block. An uploader only
         // accepts tiny read headers. Never accumulate a second full block.
-        let stream = AsyncThrowingStream<FileFrame,Error>.makeStream(bufferingPolicy:.bufferingOldest(requester ? 260 : 2))
+        let stream = AsyncThrowingStream<FileFrame,Error>.makeStream(
+            bufferingPolicy:.bufferingOldest(requester ? (history ? 1068 : 260) : 2))
         frames = stream.stream
         input = stream.continuation
         super.init()
@@ -182,7 +186,7 @@ extension FileRTC: RTCPeerConnectionDelegate, RTCDataChannelDelegate {
     func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
     func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
         // M159 RTCDataChannel.mm returns -1 in UInt16 getters for unset limits.
-        guard !requester, dataChannel.label == FileWire.label, dataChannel.isOrdered,
+        guard !requester, dataChannel.label == (history ? DirectHistory.label : FileWire.label), dataChannel.isOrdered,
               !dataChannel.isNegotiated, dataChannel.maxPacketLifeTime == UInt16.max,
               dataChannel.maxRetransmits == UInt16.max else { return fail() }
         let accepted: Bool = locked {
@@ -198,7 +202,8 @@ extension FileRTC: RTCPeerConnectionDelegate, RTCDataChannelDelegate {
     }
     func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
         guard dataChannel === current, !buffer.data.isEmpty, buffer.data.count <= Wire.frame,
-              requester || (!buffer.isBinary && buffer.data.count <= 80) else { return fail() }
+              requester || (history ? (buffer.isBinary && buffer.data.count <= 4096)
+                                    : (!buffer.isBinary && buffer.data.count <= 80)) else { return fail() }
         if case .dropped = input.yield(FileFrame(data:buffer.data,binary:buffer.isBinary)) { fail() }
     }
 }

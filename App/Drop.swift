@@ -14,23 +14,39 @@ extension TemporaryImports {
             let slot = dir.appendingPathComponent(String(index),isDirectory:true)
             try Paths.folder(slot)
             let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
-            guard let uti = types.first(where:{ $0.conforms(to:.data) && !$0.conforms(to:.url) })
+            guard let uti = types.first(where:{ $0.conforms(to:.folder) || $0.conforms(to:.image) })
+                    ?? types.first(where:{ $0.conforms(to:.data) && !$0.conforms(to:.url) && !$0.conforms(to:.text) })
                     ?? types.first(where:{ $0.conforms(to:.fileURL) })
+                    ?? types.first(where:{ $0.conforms(to:.data) && !$0.conforms(to:.url) })
             else { throw PaError.noAccess }
+            let suggestion = provider.suggestedName
             let saved: URL = try await withCheckedThrowingContinuation { continuation in
-                provider.loadFileRepresentation(forTypeIdentifier:uti.identifier) { source,error in
+                let copy: @Sendable (URL?,Error?) -> Void = { source,error in
                     do {
                         if let error { throw error }
                         guard let source, source.isFileURL else { throw PaError.noAccess }
-                        let attrs = try source.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey])
-                        guard attrs.isRegularFile == true, attrs.isSymbolicLink != true,
-                              Paths.safeName(source.lastPathComponent) else { throw PaError.noAccess }
-                        let destination = slot.appendingPathComponent(source.lastPathComponent)
+                        let scoped = source.startAccessingSecurityScopedResource()
+                        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+                        let attrs = try source.resourceValues(forKeys:[.isRegularFileKey,.isDirectoryKey,.isSymbolicLinkKey])
+                        guard attrs.isRegularFile == true || attrs.isDirectory == true,
+                              attrs.isSymbolicLink != true else { throw PaError.noAccess }
+                        var name = suggestion.flatMap { Paths.safeName($0) ? $0 : nil } ?? source.lastPathComponent
+                        if attrs.isRegularFile == true && (name as NSString).pathExtension.isEmpty {
+                            let ext = source.pathExtension.isEmpty ? uti.preferredFilenameExtension : source.pathExtension
+                            if let ext, !ext.isEmpty, !uti.conforms(to:.fileURL) { name += "." + ext }
+                        }
+                        guard Paths.safeName(name) else { throw Paths.unsafeName }
+                        let destination = slot.appendingPathComponent(name)
                         try FileManager.default.copyItem(at:source,to:destination)
                         try FileManager.default.setAttributes([.protectionKey:FileProtectionType.complete],
                                                               ofItemAtPath:destination.path)
                         continuation.resume(returning:destination)
                     } catch { continuation.resume(throwing:error) }
+                }
+                if uti.conforms(to:.fileURL) || uti.conforms(to:.folder) {
+                    provider.loadInPlaceFileRepresentation(forTypeIdentifier:uti.identifier) { url,_,error in copy(url,error) }
+                } else {
+                    provider.loadFileRepresentation(forTypeIdentifier:uti.identifier) { url,error in copy(url,error) }
                 }
             }
             urls.append(saved)
@@ -67,16 +83,18 @@ private actor Thumbnails {
 struct Thumbnail: View {
     let desk: Desk
     let item: DriveItem
+    var height: CGFloat = 130
+    var staged = false
     @Environment(\.deskStyle) private var style
     @State private var image: CGImage?
     var body: some View {
-        let saved = desk.queue.find(item.id)?.phase == .done
+        let saved = desk.queue.find(item.id)?.phase == .done || (staged && desk.queue.staged.contains { $0.id == item.id })
         ZStack {
             RoundedRectangle(cornerRadius:style.radius).fill(style.selected)
             if let image { Image(decorative:image,scale:1).resizable().scaledToFit() }
             else { Image(systemName:item.kind.symbol).font(.largeTitle).foregroundStyle(style.accent) }
         }
-        .frame(height:130)
+        .frame(height:height)
         .task(id:saved) {
             guard saved, item.kind == .image else { image = nil; return }
             let result = try? await Thumbnails.shared.thumbnail(item.attachment,store:desk.queue.files)

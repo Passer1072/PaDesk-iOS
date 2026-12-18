@@ -31,6 +31,25 @@ struct ImportBatch: Identifiable {
     }
 }
 
+@MainActor extension Desk {
+    /// Provider URLs can be short-lived. Materialize protected encrypted blocks while access is
+    /// valid, but leave both messaging and the transfer queue untouched until the user taps Send.
+    func stage(_ batch: ImportBatch, for recipient: Device) async throws {
+        defer { batch.release() }
+        var failed = 0
+        for url in batch.files {
+            try Task.checkCancellation()
+            do {
+                try await queue.stage(for:recipient) { store,id in
+                    try TemporaryImports.prepare(url,store:store,id:id)
+                }
+            } catch is CancellationError { throw CancellationError() }
+            catch { if batch.files.count == 1 { throw error }; failed += 1 }
+        }
+        if failed > 0 { throw PaError.invalid("\(failed) 项未能加入待发区，其他项目已保留") }
+    }
+}
+
 enum TemporaryImports {
     private static var root: URL { FileManager.default.temporaryDirectory.appendingPathComponent("PaDesk-Import", isDirectory:true) }
     static func begin() throws -> URL {
@@ -133,17 +152,30 @@ private struct OriginalPicker: UIViewControllerRepresentable {
 struct ImportMenu: View {
     let desk: Desk
     let target: ImportTarget
+    var paste: (([NSItemProvider]) -> Void)? = nil
     @State private var files = false
     @State private var folders = false
     @State private var photos = false
     @State private var preparing = false
     @State private var batch: ImportBatch?
     @State private var error: String?
+    @State private var pickedPeer: Device?
+    private func freezeTarget() {
+        if case .peer(let device) = target { pickedPeer = device } else { pickedPeer = nil }
+    }
+    private func accept(_ item: ImportBatch,peer: Device?) async throws {
+        if let peer { try await desk.stage(item,for:peer) }
+        else if case .peer = target { item.release(); throw PaError.invalid("请在目标会话重新选择") }
+        else { batch = item }
+    }
     var body: some View {
         Menu {
-            Button("文件",systemImage:"doc") { folders = false; files = true }
-            Button("文件夹",systemImage:"folder") { folders = true; files = true }
-            Button("照片和视频原件",systemImage:"photo.on.rectangle") { requestPhotos() }
+            Button("文件",systemImage:"doc") { freezeTarget(); folders = false; files = true }
+            Button("文件夹",systemImage:"folder") { freezeTarget(); folders = true; files = true }
+            Button("照片和视频原件",systemImage:"photo.on.rectangle") { freezeTarget(); requestPhotos() }
+            if let paste {
+                PasteButton(supportedContentTypes:[.fileURL,.folder,.image,.movie,.pdf,.audio,.archive],payloadAction:paste)
+            }
         } label: {
             if preparing { ProgressView().frame(width:44,height:44) }
             else { Image(systemName:"plus.circle").font(.title2).iconButton("添加文件") }
@@ -153,19 +185,29 @@ struct ImportMenu: View {
                       allowsMultipleSelection:true) { result in
             do {
                 let urls = try result.get()
-                if !urls.isEmpty { batch = ImportBatch(files:urls) }
+                if !urls.isEmpty {
+                    let fixed = pickedPeer
+                    preparing = true
+                    Task {
+                        defer { preparing = false }
+                        do { try await accept(ImportBatch(files:urls),peer:fixed) }
+                        catch let issue { error = friendly(issue) }
+                    }
+                }
             } catch let issue { if (issue as? CocoaError)?.code != .userCancelled { error = friendly(issue) } }
         }
         .sheet(isPresented:$photos) {
             OriginalPicker { result in
                 photos = false
+                let fixed = pickedPeer
                 Task {
                     do {
                         let ids = try result.get()
                         if ids.isEmpty { return }
                         preparing = true
                         defer { preparing = false }
-                        batch = try await TemporaryImports.originals(ids)
+                        let received = try await TemporaryImports.originals(ids)
+                        try await accept(received,peer:fixed)
                     } catch let issue { error = friendly(issue) }
                 }
             }

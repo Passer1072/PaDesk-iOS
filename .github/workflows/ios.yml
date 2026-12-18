@@ -37,25 +37,28 @@ jobs:
           unzip -q gen.zip
           "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Build the locked account engine for iPhone and native tests
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/account-target
+        run: bash account/ios.sh --with-host-tests
       - name: Build for iPhone without a developer account
         env:
           INCLUDE_SHARE: ${{ inputs.share }}
         run: |
           set -euo pipefail
+          bash scripts/build-ipa.sh
           if [[ "$INCLUDE_SHARE" == true ]]; then
             bash scripts/build-ipa.sh --share
-          else
-            bash scripts/build-ipa.sh
           fi
       - name: Run Swift core tests on macOS
-        run: bash scripts/test-core.sh
+        run: PADESK_ACCOUNT_LIBRARY="$PWD/account/lib/libpadesk_account_host.a" bash scripts/test-core.sh
       - name: Verify archive and report digest
         run: |
           set -euo pipefail
           mkdir -p out
           cp .build/*/PaDesk-*.ipa out/
           cd out
-          unzip -tq PaDesk-*.ipa
+          for archive in PaDesk-*.ipa; do unzip -tq "$archive"; done
           shasum -a 256 PaDesk-*.ipa > SHA256SUMS
           cat SHA256SUMS
       - name: Stage private draft without using Actions artifact storage

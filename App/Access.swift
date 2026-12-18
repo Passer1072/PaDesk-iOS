@@ -74,6 +74,10 @@ final class Access {
     @ObservationIgnored private var http: PaCoreHTTPS?
     @ObservationIgnored private var isActive = true
     @ObservationIgnored private var opening = false
+    @ObservationIgnored private var pendingUnlock: RecoveryKey?
+    private(set) var pendingOwner = false
+    private(set) var pendingRecovery = false
+    private(set) var recovery: RecoveryRequest?
 
     func selectServer(_ input: String) {
         guard !working, origin == nil, desk == nil, pending == nil else { return }
@@ -152,6 +156,10 @@ final class Access {
         http = adapter
         if !current.device.active {
             pending = current.device
+            pendingUnlock = current.unlock
+            pendingRecovery = current.user.history_sync == 1
+            pendingOwner = current.user.role == "owner"
+            if pendingRecovery { Task { await self.refreshRecovery() } }
             pollApproval()
             return
         }
@@ -161,11 +169,13 @@ final class Access {
             .appendingPathComponent(adapter.origin.storageID, isDirectory: true)
         let vault = try LocalVault(root: base, me: current.device, identity: identity)
         let model = Desk(account:current,api:api,identity:identity,vault:vault,link:ArchiveLink(api:api),
-                         directFactory:{ try FileRTC(requester:$0) })
+                         directFactory:{ try FileRTC(requester:$0) },historyFactory:{ try FileRTC(requester:$0,history:true) })
         model.invalidated = { [weak self] in self?.signOut(expired: true) }
         model.signal = { [weak self] event in await self?.viewer?.receive(event) }
         model.verifyRemote = { [weak self] peers in self?.viewer?.check(peers) }
         pending = nil
+        pendingUnlock = nil
+        recovery = nil
         desk = model
         if isActive { model.start() }
     }
@@ -186,11 +196,12 @@ final class Access {
         defer { opening = false }
         do {
             let identity = try Keyring.identity(pending.username, on: http.origin, create: false)
-            let latest = try await auth.me()
+            var latest = try await auth.me()
             // A late response belongs to the login that started the poll. A
             // new login on this same iPhone can have the same device ID.
             guard self.http === http, self.pending?.id == pending.id, !Task.isCancelled else { return }
             try latest.validate(name: pending.username, identity: identity, prior: pending)
+            latest.unlock = pendingUnlock
             if latest.device.active { try await install(latest, api: auth, adapter: http, identity: identity) }
             notice = nil
         } catch {
@@ -204,6 +215,38 @@ final class Access {
         isActive = true
         if pending != nil { pollApproval() }
         desk?.start()
+    }
+    func refreshRecovery() async {
+        guard pending != nil, pendingRecovery, let auth, let http else { return }
+        do {
+            let request = try await auth.recoveryStatus()
+            if self.http === http && pending != nil { recovery = request }
+        } catch {
+            guard self.http === http else { return }
+            if case PaError.api(401, _) = error { signOut(expired: true) }
+            else { notice = friendly(error) }
+        }
+    }
+    func requestRecovery(code: String? = nil) async {
+        guard pending != nil, pendingRecovery, !working, let auth, let http else { return }
+        working = true
+        defer { working = false }
+        do {
+            if let code, pendingOwner {
+                try await auth.emergencyRecovery(code)
+                guard self.http === http else { return }
+                signOut(expired: true)
+                notice = "已批准。请在 10 分钟内用原密码在本机重新登录。"
+            } else {
+                let request = try await auth.requestRecovery()
+                if self.http === http && pending != nil { recovery = request }
+            }
+        } catch {
+            guard self.http === http else { return }
+            if case PaError.api(401, _) = error { signOut(expired: true) }
+            else if case PaError.api(409, _) = error { notice = "需要已有加密恢复包。请核实申请状态或使用仍受信任的设备。" }
+            else { notice = friendly(error) }
+        }
     }
     func obscure() { viewer?.releaseFocus() }
     func background() {
@@ -222,6 +265,10 @@ final class Access {
         desk?.shutdown()
         desk = nil
         pending = nil
+        pendingUnlock = nil
+        recovery = nil
+        pendingOwner = false
+        pendingRecovery = false
         auth = nil
         http = nil
         offline = false
