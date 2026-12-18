@@ -276,7 +276,9 @@ struct TransfersView: View {
         }
         .page(style).navigationTitle("传输")
         .toolbar { ToolbarItem(placement:.topBarTrailing) {
-            Help("传输","请在前台完成传输。切换网络或断线后可重试，服务器已确认的分块会保留。切到后台会暂停直连，回到前台后继续。重启后可手动恢复。")
+            Help("传输",desk.queue.transferOffers
+                ? "保持前台。对方离线或直连失败时自动改走加密云端。双方在线时可点「立即发送」提前归档。对方仍需点接收。重启后请手动继续接收和已暂停的任务。"
+                : "请在前台完成传输。切换网络或断线后可重试，服务器已确认的分块会保留。切到后台会暂停直连，回到前台后继续。重启后可手动恢复。")
         }}
         .sheet(item:$selected) { job in
             AttachmentView(desk:desk,file:AttachmentRef(job.ticket.item,from:job.ticket.sender,to:job.ticket.recipient))
