@@ -22,6 +22,27 @@ private enum JPEG {
     }
 }
 
+// Decoded on the reader task. Only a completed image crosses over to the main actor.
+private struct HomeCanvas {
+    private var buffer: CGContext?
+    mutating func draw(_ region: HomeRegion) throws -> CGImage {
+        let frame = region.frame
+        guard let image = JPEG.decode(frame) else { throw PaError.mismatch }
+        if buffer?.width != region.fullW || buffer?.height != region.fullH {
+            guard frame.width == region.fullW, frame.height == region.fullH,
+                  let space = CGColorSpace(name:CGColorSpace.sRGB) else { throw PaError.mismatch }
+            buffer = CGContext(data:nil,width:region.fullW,height:region.fullH,bitsPerComponent:8,
+                               bytesPerRow:0,space:space,bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)
+        }
+        guard let buffer else { throw PaError.noSpace }
+        buffer.interpolationQuality = .none
+        buffer.draw(image,in:CGRect(x:region.x,y:region.fullH-region.y-frame.height,
+                                    width:frame.width,height:frame.height))
+        guard let raster = buffer.makeImage() else { throw PaError.mismatch }
+        return raster
+    }
+}
+
 @Observable @MainActor
 final class Viewer: Identifiable {
     enum Stage { case requesting, connecting, active, ended }
@@ -37,6 +58,20 @@ final class Viewer: Identifiable {
     @ObservationIgnored private var trickle: Task<Void, Never>?
     @ObservationIgnored private var track: RTCVideoTrack?
     @ObservationIgnored private var lastVideo = 0
+    @ObservationIgnored private var lastIDR = 0
+    @ObservationIgnored private var homeTime = 0
+    @ObservationIgnored private var homePackets: HomePackets?
+    @ObservationIgnored private var interruption = 0
+    @ObservationIgnored private var lastVerified = monotonicMS()
+    @ObservationIgnored private var lastCounters = VideoCounters()
+    @ObservationIgnored private var pollingStats = false
+    private(set) var jitter = 0
+    private(set) var bufferedMS = 0
+    private(set) var dropped = 0
+    private(set) var viaHome = false
+    private(set) var recovering = false
+    private(set) var connectingHint = "正在直连"
+    private(set) var directFailure = ""
     @ObservationIgnored private var sampleCount: UInt = 0
     @ObservationIgnored private var deadline = monotonicMS() + 45_000
     @ObservationIgnored private var lastReceived = 0
@@ -91,12 +126,31 @@ final class Viewer: Identifiable {
                     let account = try await desk.api.me()
                     try account.validate(name: desk.user.username, identity: desk.identity, prior: desk.me)
                     guard account.device.active else { throw PaError.mismatch }
+                    lastVerified = monotonicMS()
+                    if interruption == 0 { recovering = false }
                 } catch {
-                    if !Task.isCancelled { stop("已失去授权") }
-                    return
+                    if Task.isCancelled { return }
+                    if authorizationFailure(error) { stop("设备授权已失效"); return }
+                    signalInterrupted()
+                    if monotonicMS() - lastVerified > 12_000 {
+                        stop("无法验证设备授权，请检查网络后重试")
+                        return
+                    }
+                    continue
                 }
             }
         }
+    }
+
+    private func authorizationFailure(_ error: Error) -> Bool {
+        if let issue = error as? PaError { return issue.permanent }
+        return !(error is URLError)
+    }
+
+    func signalInterrupted() {
+        guard stage != .ended else { return }
+        recovering = true
+        releaseFocus()
     }
 
     func check(_ peers: [String:Device]) {
@@ -120,7 +174,8 @@ final class Viewer: Identifiable {
             case "accept":
                 granted = handshake.granted
                 stage = .connecting
-                deadline = monotonicMS() + 45_000
+                deadline = monotonicMS() + 35_000
+                homeTime = handshake.homeGrant == nil ? 0 : monotonicMS() + 10_500
                 // No SDP, STUN or network candidates before explicit Windows consent.
                 negotiation = Task { [weak self] in
                     guard let self else { return }
@@ -128,23 +183,35 @@ final class Viewer: Identifiable {
                         let link = try RTCLine(remote:true,h264:handshake.video)
                         line = link
                         let sdp = try await link.offer(trickle:handshake.trickle)
+                        try Task.checkCancellation()
+                        guard stage == .connecting, line === link else { return }
                         try await send(handshake.offer(sdp))
-                        if handshake.trickle { startTrickle(link) }
+                        if handshake.trickle && line === link && stage == .connecting { startTrickle(link) }
                     } catch { if !Task.isCancelled { stop(friendly(error)) } }
                 }
             case "answer":
                 guard let sdp = signal.sdp, let link = line else { throw PaError.mismatch }
+                if homeTime > 0 { homeTime = min(homeTime,monotonicMS()+7_000) }
                 negotiation = Task { [weak self] in
                     guard let self else { return }
                     do {
                         try await link.connect(sdp)
+                        try Task.checkCancellation()
+                        guard stage == .connecting, line === link, !viaHome else { return }
                         try handshake.activate()
+                        homeTime = 0
                         stage = .active
                         lastStats = monotonicMS()
                         lastReceived = lastStats
                         if handshake.video { attachVideo(link) }
                         listen(link)
-                    } catch { if !Task.isCancelled { stop(friendly(error)) } }
+                    } catch {
+                        if !Task.isCancelled && line === link && stage == .connecting {
+                            if let issue = error as? PaError, issue == .disconnected || issue == .timedOut {
+                                tryHome()
+                            } else { stop(friendly(error)) }
+                        }
+                    }
                 }
             case "ice":
                 if let values = signal.candidates, let complete = signal.complete {
@@ -157,6 +224,104 @@ final class Viewer: Identifiable {
         } catch { if !Task.isCancelled { stop(friendly(error)) } }
     }
 
+    private func tryHome() {
+        guard !viaHome && stage == .connecting else { return }
+        directFailure = line?.failureHint ?? "双方未建立直连"
+        guard handshake.homeGrant != nil else {
+            stop(directFailure + "。主机未启用 PaCore 交互模式，请更新 Windows 端或切换网络后重试。")
+            return
+        }
+        homeTime = 0
+        negotiation?.cancel()
+        trickle?.cancel()
+        line?.close()
+        line = nil
+        viaHome = true
+        connectingHint = "正在连接家中 PaCore"
+        deadline = monotonicMS() + 25_000
+        negotiation = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (signal,route) = try handshake.selectHome()
+                try await send(signal)
+                try Task.checkCancellation()
+                guard stage == .connecting else { return }
+                struct Support: Decodable { let remote_home: Int? }
+                let support: Support = try await desk.api.call("GET","/rtc/health")
+                guard support.remote_home == 1 else {
+                    stop("直连失败，家中的 PaCore 尚未升级交互通道。")
+                    return
+                }
+                try Task.checkCancellation()
+                let link = try RTCLine(remote:false,home:true)
+                line = link
+                try await link.connectHome(desk.api)
+                try Task.checkCancellation()
+                guard line === link, stage == .connecting else { return }
+                connectingHint = "等待电脑连接 PaCore"
+                homePackets = HomePackets(route)
+                try link.send(route.hello(),on:.home)
+                readHome(link,route)
+            } catch {
+                if !Task.isCancelled && stage != .ended {
+                    if (error as? PaError)?.permanent == true { stop(friendly(error)) }
+                    else { stop("手机无法直连家中 PaCore，请切换网络后重试。") }
+                }
+            }
+        }
+    }
+
+    private func proveHome(_ link: RTCLine) throws {
+        guard line === link, stage == .connecting, viaHome else { throw PaError.mismatch }
+        lastPing = monotonicMS()
+        let body = try JSONSerialization.data(withJSONObject:["t":"ping","n":lastPing])
+        guard let packet = try homePackets?.send(body,motion:false) else { throw PaError.mismatch }
+        try link.send(packet,on:.home,binary:true)
+    }
+    private func homeAuthenticated(_ link: RTCLine) throws {
+        guard line === link, stage == .connecting, viaHome else { throw PaError.mismatch }
+        try handshake.activate()
+        stage = .active
+        lastStats = monotonicMS()
+        lastReceived = lastStats
+    }
+    private func readHome(_ link: RTCLine, _ route: HomeRoute) {
+        reader = Task.detached(priority:.userInitiated) { [weak self] in
+            var packets = HomePackets(route), parts = HomeRegions(), canvas = HomeCanvas()
+            var ready = false, active = false
+            do {
+                for try await frame in link.frames {
+                    try Task.checkCancellation()
+                    guard frame.channel == .home else { throw PaError.mismatch }
+                    if !ready {
+                        guard !frame.binary, frame.data == Data("ready".utf8) else { throw PaError.mismatch }
+                        ready = true
+                        try await self?.proveHome(link)
+                        continue
+                    }
+                    guard frame.binary else { throw PaError.mismatch }
+                    let packet = try packets.receive(frame.data)
+                    if !active {
+                        try await self?.homeAuthenticated(link)
+                        active = true
+                    }
+                    switch packet {
+                    case .control(let data): try await self?.control(data)
+                    case .region(let data):
+                        if let region = try parts.ingest(data) {
+                            let image = try canvas.draw(region)
+                            await self?.display(image,number:region.frame.number)
+                        }
+                    }
+                }
+            } catch PaError.mismatch {
+                if !Task.isCancelled { await self?.stop("交互数据验证失败，会话已停止。") }
+                return
+            } catch { /* closed or cancelled */ }
+            if !Task.isCancelled { await self?.stop(active ? "PaCore 交互连接已中断。" : "未能与电脑在 PaCore 会合，请检查两端网络后重试。") }
+        }
+    }
+
     private func startTrickle(_ link: RTCLine) {
         trickle = Task { [weak self] in
             do {
@@ -164,7 +329,12 @@ final class Viewer: Identifiable {
                     guard let self else { return }
                     try await self.send(self.handshake.ice(candidates))
                 }
-            } catch { if !Task.isCancelled { self?.stop(friendly(error)) } }
+            } catch {
+                if !Task.isCancelled, let self, self.line === link && self.stage == .connecting {
+                    if let issue = error as? PaError, issue.permanent { self.stop(friendly(error)) }
+                    else { self.tryHome() }
+                }
+            }
         }
     }
     private func attachVideo(_ link: RTCLine) {
@@ -174,9 +344,10 @@ final class Viewer: Identifiable {
         video = layer
         lastVideo = monotonicMS()
         profileWidth = 1920
-        profileFPS = 30
-        quality = 70
+        profileFPS = 60
+        quality = 68
         PaAttachRenderer(source,layer)
+        profile()
     }
     private func detachVideo() {
         if let video, let track { PaDetachRenderer(track,video) }
@@ -185,7 +356,7 @@ final class Viewer: Identifiable {
         dimensions = .zero
     }
     func fallback(notify: Bool) {
-        guard stage == .active else { return }
+        guard stage == .active, !viaHome else { return }
         releaseFocus()
         detachVideo()
         if notify { command(["t":"fallback","format":"jpeg-v1"]) }
@@ -242,10 +413,46 @@ final class Viewer: Identifiable {
         default: break
         }
     }
+    private func reportVideo(_ count: Int) {
+        guard let link = line, video != nil, !pollingStats else { return }
+        pollingStats = true
+        link.videoStats { [weak self,weak link] drops, delay, emitted, variation, path in
+            Task { @MainActor in
+                guard let self, let link, self.line === link, self.stage == .active else { return }
+                self.pollingStats = false
+                guard self.video != nil, !self.recovering else { return }
+                let stats = self.lastCounters.measure(dropped:drops,buffer:delay,emitted:emitted)
+                self.dropped = stats.lost
+                self.bufferedMS = stats.wait
+                self.jitter = variation
+                if path > 0 && self.rtt == 0 { self.rtt = path }
+                self.command(["t":"video-receiver","frames":min(180,count),"dropped":stats.lost,
+                              "buffer_ms":min(5000,stats.wait),"jitter_ms":min(5000,max(0,variation))])
+            }
+        }
+    }
     private func tick() {
         let now = monotonicMS()
+        if stage != .ended && now - lastVerified > 13_000 {
+            stop("无法继续验证设备授权，请检查网络后重试。")
+            return
+        }
         if stage == .active {
             guard now - lastReceived <= 10_000, line?.isOpen == true else { stop("连接已中断"); return }
+            if line?.unstable == true {
+                if interruption == 0 {
+                    interruption = now
+                    signalInterrupted()
+                }
+                if now - interruption > 3_000 { stop("连接中断，请重新发起远程桌面。") }
+                return
+            }
+            if interruption != 0 {
+                interruption = 0
+                if now - lastVerified < 6_000 { recovering = false }
+                command(["t":"focus","active":false])
+                if video != nil { command(["t":"idr"]); lastIDR = now }
+            }
             if now - lastPing >= 2_000 {
                 lastPing = now
                 command(["t":"ping", "n":now])
@@ -257,16 +464,26 @@ final class Viewer: Identifiable {
                     sampleCount = samples
                     lastVideo = now
                     if video.videoSize != dimensions { dimensions = video.videoSize }
-                } else if now - lastVideo >= 4_000 { fallback(notify:true) }
+                } else if now - lastVideo >= 5_200 { fallback(notify:true) }
+                else if now - lastVideo >= 1_500 && now - lastIDR >= 1_500 {
+                    lastIDR = now
+                    command(["t":"idr"])
+                }
             }
             if now - lastStats >= 1_000 {
                 fps = Int((Double(frames * 1000) / Double(now - lastStats)).rounded())
+                if video != nil { reportVideo(frames) }
                 frames = 0
                 lastStats = now
             }
         } else if stage != .ended {
+            if stage == .connecting && homeTime > 0 && now >= homeTime { tryHome(); return }
             seconds = max(0, (deadline - now + 999) / 1000)
-            if now >= deadline { stop(stage == .requesting ? "等待授权超时" : "无法建立直连") }
+            if now >= deadline {
+                if stage == .requesting { stop("等待授权超时") }
+                else if viaHome { stop("PaCore 交互连接超时，两端都需要能直连家庭服务器。") }
+                else { stop((line?.failureHint ?? "主机没有回复") + "，请检查网络后重试。") }
+            }
         }
     }
 
@@ -275,12 +492,17 @@ final class Viewer: Identifiable {
         do {
             let data = try JSONSerialization.data(withJSONObject: object)
             guard data.count <= 4096 else { throw PaError.mismatch }
-            try line.send(data, on: motion ? .pointer : .control)
+            if viaHome {
+                guard let packet = try homePackets?.send(data,motion:motion) else { throw PaError.mismatch }
+                try line.send(packet,on:.home,binary:true)
+            } else {
+                try line.send(data, on: motion ? .pointer : .control)
+            }
         } catch { stop("连接已中断") }
     }
 
     func focus() {
-        guard stage == .active, granted, dimensions.width > 0, !focused else { return }
+        guard stage == .active, granted, dimensions.width > 0, !focused, !recovering else { return }
         focused = true
         command(["t":"focus","active":true])
     }
@@ -290,6 +512,7 @@ final class Viewer: Identifiable {
         command(["t":"focus","active":false])
     }
     func profile() {
+        guard !viaHome else { return }
         command(["t":"quality","width":min(video == nil ? 1920 : 2560,max(640,profileWidth)),
                  "fps":min(video == nil ? 24 : 60,max(3,profileFPS)),
                  "quality":min(85,max(35,quality))])
@@ -326,7 +549,11 @@ final class Viewer: Identifiable {
         negotiation?.cancel()
         sessionGuard?.cancel()
         trickle?.cancel()
-        if let line, line.isOpen {
+        if let line, line.isOpen, viaHome {
+            if notify, let packet = try? homePackets?.send(Data(#"{"t":"end"}"#.utf8),motion:false) {
+                try? line.send(packet,on:.home,binary:true)
+            }
+        } else if let line, line.isOpen {
             if focused { try? line.send(Data(#"{"t":"focus","active":false}"#.utf8), on: .control) }
             if notify { try? line.send(Data(#"{"t":"end"}"#.utf8), on: .control) }
         }
@@ -336,6 +563,7 @@ final class Viewer: Identifiable {
         detachVideo()
         line?.close()
         line = nil
+        homePackets = nil
         let message = handshake.end()
         if notify { Task { [self] in try? await send(message) } }
     }

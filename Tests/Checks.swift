@@ -212,6 +212,8 @@ struct Checks {
                 try expect(CleanupSelection.IDs([Wire.id()]).confirmationText(count: 1, bytes: 1024).contains("已勾选"))
                 try testFiles(root)
                 try testRemote()
+                try testHomeScreen()
+                try testMessageThumbnail()
                 try testFileProtocol()
                 print("PASS files-direct-v1 signal binding + permissions + ICE/SDP filters + framing")
                 print("PASS crypto + routing + approvals + drive keys + folder integrity + archive framing + remote state")

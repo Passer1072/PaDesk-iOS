@@ -23,11 +23,15 @@ struct ViewerScreen: View {
                 if viewer.stage == .active {
                     ViewThatFits(in:.horizontal) {
                         HStack(spacing:8) {
+                            routeStatus
                             controlStatus
                             if viewer.fps > 0 { Text("\(viewer.fps) fps").monospacedDigit() }
                             if viewer.rtt > 0 { Text("\(viewer.rtt) ms").monospacedDigit() }
                         }.fixedSize()
-                        controlStatus.lineLimit(2).minimumScaleFactor(0.85)
+                        VStack(spacing:1) {
+                            routeStatus
+                            controlStatus
+                        }.font(.caption).lineLimit(1).minimumScaleFactor(0.8)
                     }
                 } else { Text(verbatim:desk.display(viewer.peer)).lineLimit(1).truncationMode(.middle) }
                 Spacer(minLength:2)
@@ -65,7 +69,7 @@ struct ViewerScreen: View {
                             } else {
                                 ProgressView()
                                 Text(viewer.stage == .requesting ? "等待主机批准 · \(viewer.seconds) 秒" :
-                                     "正在直连 · \(viewer.seconds) 秒")
+                                     "\(viewer.connectingHint) · \(viewer.seconds) 秒")
                             }
                         }
                     }
@@ -78,7 +82,7 @@ struct ViewerScreen: View {
                 } else {
                     Button("恢复控制") { viewer.focus() }
                         .buttonStyle(.borderedProminent).frame(minHeight:48)
-                        .disabled(viewer.dimensions.width == 0)
+                        .disabled(viewer.dimensions.width == 0 || viewer.recovering)
                 }
             }
         }
@@ -104,6 +108,11 @@ struct ViewerScreen: View {
         .messageAlert($notice)
     }
 
+    private var routeStatus: some View {
+        Text(viewer.recovering ? "网络恢复中" : (viewer.viaHome ? "PaCore 交互" : "P2P 直连"))
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(viewer.viaHome || viewer.recovering ? Color.orange : Color(rgb:0x75dfb6))
+    }
     private var controlStatus: some View {
         Text(viewer.granted ? (viewer.focused ? "控制中" : "已暂停") : "仅查看")
             .foregroundStyle(viewer.focused ? .orange : .white)
@@ -181,18 +190,41 @@ private struct Quality: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section(viewer.video == nil ? "JPEG" : "H.264") {
+                Section(viewer.viaHome ? "PaCore 交互" : "P2P 直连") {
+                    if viewer.dimensions.width > 0 {
+                        LabeledContent("当前画面",value:"\(Int(viewer.dimensions.width)) × \(Int(viewer.dimensions.height))")
+                    }
                     if viewer.fps > 0 { LabeledContent("解码帧率",value:"\(viewer.fps) fps") }
                     if viewer.rtt > 0 { LabeledContent("网络往返",value:"\(viewer.rtt) ms") }
-                    Picker("画面宽度",selection:$viewer.profileWidth) {
-                        ForEach(viewer.video == nil ? [640,960,1280,1600,1920] : [640,960,1280,1600,1920,2560],id:\.self) {
-                            Text("\($0) px").tag($0)
-                        }
-                    }
-                    Stepper("帧率上限 \(viewer.profileFPS)",value:$viewer.profileFPS,in:3...(viewer.video == nil ? 24 : 60))
-                    Stepper("画质 \(viewer.quality)",value:$viewer.quality,in:35...85)
                     if viewer.video != nil {
-                        Button("本次会话切换至 JPEG") { viewer.fallback(notify:true) }
+                        LabeledContent("网络抖动",value:"\(viewer.jitter) ms")
+                        LabeledContent("接收缓冲",value:"\(viewer.bufferedMS) ms")
+                        LabeledContent("本次采样丢帧",value:"\(viewer.dropped)")
+                    }
+                    if viewer.viaHome {
+                        Help("连接方式","\(viewer.directFailure)。手机和电脑分别直连 PaCore，按需更新桌面变化区域。")
+                    }
+                }
+                if !viewer.viaHome {
+                    Section(viewer.video == nil ? "JPEG" : "H.264") {
+                        if viewer.video != nil {
+                            HStack {
+                                Button("1080p 60") { viewer.profileWidth = 1920; viewer.profileFPS = 60; viewer.quality = 68 }
+                                Spacer()
+                                Button("2K 60") { viewer.profileWidth = 2560; viewer.profileFPS = 60; viewer.quality = 72 }
+                            }.buttonStyle(.bordered)
+                        }
+                        Picker("画面宽度",selection:$viewer.profileWidth) {
+                            ForEach(viewer.video == nil ? [640,960,1280,1600,1920] : [640,960,1280,1600,1920,2560],id:\.self) {
+                                Text("\($0) px").tag($0)
+                            }
+                        }
+                        Stepper("帧率上限 \(viewer.profileFPS)",value:$viewer.profileFPS,
+                                in:(viewer.video == nil ? 3 : 5)...(viewer.video == nil ? 24 : 60))
+                        Stepper("画质 \(viewer.quality)",value:$viewer.quality,in:35...85)
+                        if viewer.video != nil {
+                            Button("本次会话切换至 JPEG") { viewer.fallback(notify:true) }
+                        }
                     }
                 }
                 Section("操作帮助") {
@@ -201,7 +233,7 @@ private struct Quality: View {
                 }
             }.navigationTitle("画面与控制").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement:.confirmationAction) {
-                    Button("应用") { viewer.profile(); dismiss() }
+                    Button(viewer.viaHome ? "完成" : "应用") { viewer.profile(); dismiss() }
                 }}
         }
     }

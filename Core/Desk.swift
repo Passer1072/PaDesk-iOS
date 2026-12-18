@@ -92,6 +92,7 @@ final class Desk {
     var selectedPeer: String?
     @ObservationIgnored var invalidated: (() -> Void)?
     @ObservationIgnored var signal: ((Event) async -> Void)?
+    @ObservationIgnored var controlInterrupted: (() -> Void)?
     @ObservationIgnored var verifyRemote: (([String:Device]) -> Void)?
     @ObservationIgnored private var foreground = false
     @ObservationIgnored private var stopped = false
@@ -224,7 +225,8 @@ final class Desk {
                     queue.direct?.disconnect()
                     historyDirect?.disconnect()
                     status = friendly(error)
-                    verifyRemote?([:])
+                    if (error as? PaError)?.permanent == true { verifyRemote?([:]) }
+                    else { controlInterrupted?() }
                     handle(error, visible: false)
                     let delay = [1,2,4,8,15][min(failures,4)]
                     failures += 1
@@ -267,6 +269,7 @@ final class Desk {
         invalidated = nil
         signal = nil
         verifyRemote = nil
+        controlInterrupted = nil
     }
 
     func handle(_ error: Error, visible: Bool = true) {

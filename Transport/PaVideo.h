@@ -7,6 +7,10 @@ FOUNDATION_EXPORT RTCRtpTransceiver * _Nullable PaAddVideoReceiver(RTCPeerConnec
                                                                    RTCPeerConnection *connection);
 FOUNDATION_EXPORT void PaAttachRenderer(RTCVideoTrack *track, id<RTCVideoRenderer> renderer);
 FOUNDATION_EXPORT void PaDetachRenderer(RTCVideoTrack *track, id<RTCVideoRenderer> renderer);
+typedef void (^PaStatsHandler)(NSInteger drops, NSInteger bufferMS, NSInteger emitted,
+                               NSInteger jitterMS, NSInteger pathMS);
+FOUNDATION_EXPORT void PaReadRemoteStats(RTCPeerConnection *connection, PaStatsHandler completion);
+
 @interface PaRTPDisplay : UIView <RTCVideoRenderer>
 @property(nonatomic,readonly) CGSize videoSize;
 @property(nonatomic,readonly) NSUInteger decodedFrames;

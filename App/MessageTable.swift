@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 enum RowAction {
-    case open, quote, forward, copy, retract, remove, jump
+    case open, activate, quote, forward, copy, retract, remove, jump
 }
 
 /// A native table keeps the first visible message's *pixel* offset when an older page is
@@ -52,7 +52,7 @@ struct MessageTable: UIViewRepresentable {
             cell.selectionStyle = .none
             cell.backgroundColor = .clear
             cell.contentConfiguration = UIHostingConfiguration {
-                Bubble(desk:desk,row:model,act:act)
+                Bubble(desk:desk,row:model,act:act).id(model.id)
                     .environment(\.deskStyle,style).tint(style.accent)
             }.margins(.vertical,4).margins(.horizontal,12)
             return cell
@@ -89,7 +89,12 @@ struct MessageTable: UIViewRepresentable {
             lastQuery = next.model.query
             lastJump = next.jumpID
             parent = next
-            guard old != next.rows || changedStyle || jump != nil || searchChanged else { return }
+            // A compatible client may add a thumbnail later. Manifest equality intentionally
+            // ignores it for file transfers, but the visible row needs to be refreshed.
+            func same(_ a: ChatRow, _ b: ChatRow) -> Bool {
+                a == b && a.body?.attachment?.thumb == b.body?.attachment?.thumb
+            }
+            guard !old.elementsEqual(next.rows,by:same) || changedStyle || jump != nil || searchChanged else { return }
 
             let firstPath = table.indexPathsForVisibleRows?.min()
             var anchor: (id:String, offset:CGFloat)?
@@ -104,7 +109,7 @@ struct MessageTable: UIViewRepresentable {
             values = next.rows
             UIView.performWithoutAnimation {
                 if !changedStyle && old.count == values.count && zip(old,values).allSatisfy({ $0.id == $1.id }) {
-                    let dirty = old.indices.filter { old[$0] != values[$0] }.map { IndexPath(row:$0,section:0) }
+                    let dirty = old.indices.filter { !same(old[$0],values[$0]) }.map { IndexPath(row:$0,section:0) }
                     if !dirty.isEmpty { table.reloadRows(at:dirty,with:.none) }
                 } else { table.reloadData() }
                 table.layoutIfNeeded()
@@ -134,7 +139,9 @@ private struct Bubble: View {
     let row: ChatRow
     let act: (RowAction,ChatRow) -> Void
     @Environment(\.deskStyle) private var style
+    @Environment(\.verticalSizeClass) private var verticalSize
     private var mine: Bool { row.message.from == desk.me.id }
+    private var attachment: Bool { row.body?.attachment != nil }
     private var ink: Color { mine && style.palette == 3 ? .white : style.ink }
     var body: some View {
         if row.message.retracted {
@@ -142,7 +149,10 @@ private struct Bubble: View {
                 .frame(maxWidth:.infinity,minHeight:40)
         } else {
             HStack(alignment:.bottom,spacing:4) {
-                if mine { Spacer(minLength:18); menu }
+                if mine {
+                    Spacer(minLength:18)
+                    if !attachment { menu }
+                }
                 VStack(alignment:.leading,spacing:7) {
                     if let body = row.body {
                         if let quote = body.quote, !quote.isEmpty {
@@ -155,14 +165,21 @@ private struct Bubble: View {
                         }
                         if let file = AttachmentRef(row) {
                             let offer = file.current(desk.queue)
-                            Button {
-                                if file.canReceive(desk.queue) {
-                                    desk.perform { try await file.receive(desk.queue) }
-                                } else { act(.open,row) }
-                            } label: {
-                                FileCard(desk:desk,item:file.item,offer:offer)
+                            let local = file.item.localPhoto(in:desk.queue)
+                            let photo = local || file.item.inlineThumb != nil
+                            Button { act(.activate,row) } label: {
+                                VStack(alignment:.leading,spacing:5) {
+                                    if photo {
+                                        Thumbnail(desk:desk,item:file.item,height:verticalSize == .compact ? 122 : 180,
+                                                  hideOnFailure:true)
+                                    }
+                                    FileCard(desk:desk,item:file.item,thumbnailCaption:photo,offer:offer)
+                                }
+                                .frame(maxWidth:photo ? 270 : nil,alignment:.leading)
+                                .contentShape(Rectangle())
                             }.buttonStyle(.plain)
-                            .accessibilityHint(file.canReceive(desk.queue) ? "接收此文件，直连时双方会交换网络地址" : "查看文件详情")
+                            .accessibilityHint(Text(verbatim:file.tap(in:desk.queue).rawValue))
+                            .accessibilityAction(named:Text("查看附件")) { act(.open,row) }
                             if let offer {
                                 OfferButtons(queue:desk.queue,value:offer,file:file)
                             }
@@ -187,7 +204,10 @@ private struct Bubble: View {
                             in:RoundedRectangle(cornerRadius:style.bubble,style:.continuous))
                 .contextMenu { actions }
                 .accessibilityActions { actions }
-                if !mine { menu; Spacer(minLength:18) }
+                if !mine {
+                    if !attachment { menu }
+                    Spacer(minLength:18)
+                }
             }
         }
     }

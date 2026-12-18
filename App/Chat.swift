@@ -16,6 +16,9 @@ struct Chat: View {
     @State private var pendingDelete: ChatRow?
     @State private var pendingRetract: ChatRow?
     @State private var detail: AttachmentRef?
+    @State private var photo: DriveItem?
+    @State private var prepared: PreparedAttachment?
+    @State private var preparing: Task<Void,Never>?
     @State private var selectedForward: ForwardPicker.Content?
     @State private var voice = false
     @State private var choosingRemote = false
@@ -68,6 +71,12 @@ struct Chat: View {
                 Button(searching ? "搜索更早消息" : "加载更早记录") { Task { await model.load(older:true) } }
                     .frame(minHeight:44)
             }
+            if let preparing {
+                HStack {
+                    ProgressView("正在解密校验")
+                    Button("取消") { preparing.cancel() }.frame(minHeight:44)
+                }
+            }
             contents
             if !searching {
                 if !compact || !focused { pendingRows }
@@ -91,7 +100,15 @@ struct Chat: View {
             return true
         }
         .onChange(of:mode) { _,value in if value != .messages { model.setVisible([]) } }
-        .onDisappear { focused = false; model.setVisible([]) }
+        .onDisappear { focused = false; model.setVisible([]); preparing?.cancel() }
+        .sheet(item:$photo) { item in AttachmentPreview(desk:desk,item:item).id(item.id) }
+        .sheet(item:$prepared) { document in
+            if document.file.canPreview {
+                AttachmentPreview(desk:desk,item:document.file.item,documentURL:document.url)
+            } else {
+                ExportDocument(url:document.url) { prepared = nil }
+            }
+        }
         .sheet(item:$detail) { AttachmentView(desk:desk,file:$0) }
         .sheet(item:$transfer) { job in
             AttachmentView(desk:desk,file:AttachmentRef(job.ticket.item,from:job.ticket.sender,to:job.ticket.recipient))
@@ -161,19 +178,22 @@ struct Chat: View {
                 }
         } else {
             let attachments = model.filtered.reversed().compactMap(AttachmentRef.init).filter {
-                mode == .files || $0.item.kind == .image || $0.item.kind == .video
+                mode == .files || $0.item.isPhoto || $0.item.kind == .video
             }
             ScrollView {
                 let count = mode == .photos && textSize < .xxLarge ? 2 : 1
                 LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:10),count:count),spacing:10) {
                     ForEach(attachments) { item in
-                        Button { detail = item } label: {
+                        Button { activate(item) } label: {
                             VStack {
                                 if mode == .photos { Thumbnail(desk:desk,item:item.item) }
                                 FileCard(desk:desk,item:item.item,thumbnailCaption:mode == .photos,
                                          offer:item.current(desk.queue))
                             }.padding(12).background(style.panel,in:RoundedRectangle(cornerRadius:style.radius))
                         }.buttonStyle(.plain)
+                        .accessibilityHint(Text(verbatim:item.tap(in:desk.queue).rawValue))
+                        .contextMenu { Button("查看附件",systemImage:"doc") { detail = item } }
+                        .accessibilityAction(named:Text("查看附件")) { detail = item }
                     }
                 }.padding(12)
                 if attachments.isEmpty { ContentUnavailableView("本页暂无附件",systemImage:"doc") }
@@ -188,10 +208,14 @@ struct Chat: View {
             ScrollView(.horizontal,showsIndicators:false) {
                 HStack {
                     ForEach(outgoing) { job in
-                        Button { transfer = job } label: {
+                        let file = AttachmentRef(job.ticket.item,from:job.ticket.sender,to:job.ticket.recipient)
+                        Button { activate(file) } label: {
                             Label("\(job.ticket.file.name) · \(job.label)",systemImage:job.ticket.item.kind.symbol)
                                 .lineLimit(1).frame(maxWidth:240,minHeight:44)
                         }
+                        .accessibilityHint(Text(verbatim:file.tap(in:desk.queue).rawValue))
+                        .contextMenu { Button("传输详情",systemImage:"doc") { transfer = job } }
+                        .accessibilityAction(named:Text("传输详情")) { transfer = job }
                     }
                     ForEach(texts) { record in
                         Menu {
@@ -298,9 +322,40 @@ struct Chat: View {
             access.viewer = viewer
         } catch { localError = friendly(error) }
     }
+    private func activate(_ file: AttachmentRef) {
+        let queue = desk.queue
+        switch file.tap(in:queue) {
+        case .photo:
+            focused = false
+            photo = file.item
+        case .preview, .save:
+            guard preparing == nil else { return }
+            focused = false
+            let store = queue.files, manifest = file.item.attachment, target = peer.id
+            preparing = Task {
+                defer { preparing = nil }
+                do {
+                    let url = try await offload { try store.export(manifest) }
+                    let document = PreparedAttachment(file,url:url,store:store)
+                    guard !Task.isCancelled, target == peer.id,
+                          [.preview,.save].contains(file.tap(in:queue)) else { return }
+                    prepared = document
+                } catch {
+                    if !Task.isCancelled { localError = friendly(error) }
+                }
+            }
+        case .receive: desk.perform { try await file.receive(queue) }
+        case .resume:
+            if let job = queue.find(file.id) { queue.resume(job) }
+        case .unavailable: break
+        }
+    }
+
     private func act(_ action:RowAction,_ row:ChatRow) {
         switch action {
         case .open: detail = AttachmentRef(row)
+        case .activate:
+            if let file = AttachmentRef(row) { activate(file) }
         case .quote:
             endSearch()
             mode = .messages

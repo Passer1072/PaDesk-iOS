@@ -12,10 +12,12 @@ struct RemoteSignal: Codable, Equatable {
     var trickle: Bool?
     var candidates: [ICE]?
     var complete: Bool?
+    var home: Bool?
+    var grant, key: String?
 }
 
 struct RemoteHandshake {
-    enum State: Equatable { case requesting, accepted, offered, answered, active, closed }
+    enum State: Equatable { case requesting, accepted, offered, answered, viaHome, active, closed }
     let me, peer: Device
     let wantControl: Bool
     let allowVideo: Bool
@@ -24,6 +26,7 @@ struct RemoteHandshake {
     private(set) var granted = false
     private(set) var video = false
     private(set) var trickle = false
+    private(set) var homeGrant: String?
     private var seen: Set<String> = []
     private let started: Int
 
@@ -43,7 +46,7 @@ struct RemoteHandshake {
         guard state == .requesting else { throw PaError.mismatch }
         return RemoteSignal(id: Wire.id(), from: me.id, to: peer.id, sid: sid, t: "request",
                             control: wantControl, formats: allowVideo ? ["h264-rtp-v1","jpeg-v1"] : ["jpeg-v1"],
-                            trickle: true)
+                            trickle: true, home: true)
     }
 
     mutating func offer(_ sdp: String) throws -> RemoteSignal {
@@ -52,8 +55,20 @@ struct RemoteHandshake {
         return RemoteSignal(id: Wire.id(), from: me.id, to: peer.id, sid: sid, t: "offer", sdp: sdp)
     }
     mutating func activate() throws {
-        guard state == .answered else { throw PaError.mismatch }
+        guard state == .answered || state == .viaHome else { throw PaError.mismatch }
         state = .active
+    }
+    mutating func selectHome() throws -> (RemoteSignal, HomeRoute) {
+        guard let grant = homeGrant, [.accepted,.offered,.answered].contains(state) else { throw PaError.mismatch }
+        let key = Crypto.randomKey()
+        let route = try HomeRoute(sid:sid,grant:grant,peer:peer.id,key:key)
+        let signal = RemoteSignal(id:Wire.id(),from:me.id,to:peer.id,sid:sid,t:"home",
+                                  grant:grant,key:key.base64EncodedString())
+        state = .viaHome
+        homeGrant = nil
+        video = false
+        trickle = false
+        return (signal,route)
     }
     func ice(_ batch: ICEBatch) throws -> RemoteSignal {
         guard trickle, [.offered,.answered,.active].contains(state) else { throw PaError.mismatch }
@@ -88,6 +103,7 @@ struct RemoteHandshake {
             granted = control
             video = sig.format == "h264-rtp-v1"
             trickle = sig.trickle == true
+            homeGrant = sig.home == true ? sig.id : nil
             state = .accepted
         case "answer":
             guard state == .offered else { return nil }
@@ -107,7 +123,7 @@ struct RemoteHandshake {
     }
 }
 
-struct RemoteFrame {
+struct RemoteFrame: Sendable {
     let number, width, height: Int
     let jpeg: Data
 }

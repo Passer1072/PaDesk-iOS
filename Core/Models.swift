@@ -241,11 +241,33 @@ struct Manifest: Codable, Identifiable, Equatable {
     let id, key, name: String
     let size: Int
     let entries: [Entry]
+    // Display-only metadata. Older clients can omit it when projecting the same file.
+    var thumb: String? = nil
+    static func ==(a: Self, b: Self) -> Bool {
+        a.id == b.id && a.key == b.key && a.name == b.name && a.size == b.size && a.entries == b.entries
+    }
     var chunks: Int { size / Wire.chunk + (size % Wire.chunk == 0 ? 0 : 1) }
     var isFolder: Bool { entries.first?.dir == true || entries.count > 1 }
     func length(at index: Int) throws -> Int {
         guard (0...Wire.maxArchive).contains(size), index >= 0, index < chunks else { throw PaError.mismatch }
         return min(Wire.chunk, size - index * Wire.chunk)
+    }
+}
+
+extension Manifest {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(id: fields.decode(String.self, forKey: .id),
+                      key: fields.decode(String.self, forKey: .key),
+                      name: fields.decode(String.self, forKey: .name),
+                      size: fields.decode(Int.self, forKey: .size),
+                      entries: fields.decode([Entry].self, forKey: .entries))
+        // A bad optional preview must not break authentication or receipt of the original.
+        if !isFolder, Kind.classify(URL(fileURLWithPath:name)) == .image,
+           let value = try? fields.decode(String.self, forKey: .thumb),
+           value.utf8.count <= InlinePhoto.base64Limit, !value.isEmpty {
+            thumb = value
+        }
     }
 }
 

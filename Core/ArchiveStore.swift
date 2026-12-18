@@ -167,6 +167,7 @@ struct ArchiveStore {
             index += 1
             progress(size)
         }
+        var photo: Data?
         try Paths.walk(source) { path, handle, length in
             guard let handle else {
                 entries.append(Entry(path: path, size: 0, sha256: "", dir: true))
@@ -174,6 +175,7 @@ struct ArchiveStore {
             }
             guard length <= Wire.maxArchive - size else { throw PaError.invalid("总大小超过归档上限") }
             try Paths.ensureSpace(length + block.count, at: dir)
+            if entries.isEmpty { photo = InlinePhoto.collect(name: path, size: length) }
             var sha = Crypto.SHA256()
             var left = length
             while left > 0 {
@@ -181,6 +183,7 @@ struct ArchiveStore {
                 let count = min(512 * 1024, left, Wire.chunk - block.count)
                 guard let data = try handle.read(upToCount: count), !data.isEmpty else { throw PaError.noAccess }
                 sha.update(data)
+                photo?.append(data)
                 block.append(data)
                 left -= data.count
                 size += data.count
@@ -191,7 +194,7 @@ struct ArchiveStore {
         try sealBlock()
         let file = Manifest(id: id, key: key.base64EncodedString(),
                             name: source.lastPathComponent.precomposedStringWithCanonicalMapping,
-                            size: size, entries: entries)
+                            size: size, entries: entries, thumb: InlinePhoto.encode(photo))
         try file.validate()
         success = true
         return file
@@ -207,13 +210,15 @@ struct ArchiveStore {
         defer { if !success { try? remove(id) } }
         try Paths.ensureSpace(manifest.size, at: dir)
         let key = Crypto.randomKey()
+        var photo = manifest.isFolder ? nil : InlinePhoto.collect(name:manifest.name, size:manifest.size)
         for i in 0..<manifest.chunks {
             try Task.checkCancellation()
             let clear = try open(packet(manifest, index: i), manifest, index: i)
+            photo?.append(clear)
             try write(Crypto.encrypt(clear, key: key, context: "\(id):\(i)"), id: id, index: i)
         }
         let copy = Manifest(id: id, key: key.base64EncodedString(), name: manifest.name,
-                            size: manifest.size, entries: manifest.entries)
+                            size: manifest.size, entries: manifest.entries, thumb: InlinePhoto.encode(photo))
         try verify(copy)
         success = true
         return copy

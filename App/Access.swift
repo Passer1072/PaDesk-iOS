@@ -173,6 +173,7 @@ final class Access {
         model.invalidated = { [weak self] in self?.signOut(expired: true) }
         model.signal = { [weak self] event in await self?.viewer?.receive(event) }
         model.verifyRemote = { [weak self] peers in self?.viewer?.check(peers) }
+        model.controlInterrupted = { [weak self] in self?.viewer?.signalInterrupted() }
         pending = nil
         pendingUnlock = nil
         recovery = nil

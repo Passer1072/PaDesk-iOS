@@ -1,6 +1,13 @@
-# PaDesk · iPhone 0.2.8
+# PaDesk · iPhone 0.2.9
 
 SwiftUI 客户端面向 iOS 17 及以上版本。首次启动时填入你信任的 PaCore HTTPS 域名，例如 `https://core.example.org`，确认后使用独立账号登录。示例域名不可用。本项目不提供公共账号或托管服务。不同服务器的身份、会话和文件分开保存。
+
+## 0.2.9 的变化
+
+- 在会话中直接显示发送端生成的小图。小图随消息加密，最长边 384 像素且 JPEG 最多 16 KiB。旧消息和不适合生成小图的附件仍显示文件卡片。轻点接收原图，接收完成后再点图片即可放大，双击或双指缩放，点「关闭」返回。长按图片或文件打开操作菜单。
+- 直连默认向 Windows 请求 1080p 60 帧，可选 2K 60 帧。实际帧率受采集、编码、协商、网络和设备能力影响。可在「画面与控制」检查解码帧率、抖动、缓冲和丢帧。
+- 每次由同账号 Windows 主机确认。直连建立失败后，新版主机和 iPhone 分别直连升级后的 PaCore 网桥，手机显示「PaCore 交互」。网桥转发端到端加密的变更区域和控制数据，适合看文字和操作。远控的 HTTPS 隧道只交换授权和连接信息。两端任一端无法连到网桥时会停止并提示重试，不会经隧道发送画面、键盘或指针。网络恢复后需手动恢复控制。
+- 覆盖安装请沿用原 Apple 账号、应用标识和扩展配置，保留旧版数据及设备密钥。
 
 ## 安装到 iPhone
 
@@ -11,7 +18,7 @@ SwiftUI 客户端面向 iOS 17 及以上版本。首次启动时填入你信任�
 
 ## 构建与侧载
 
-0.2.8（5）的账号组件目标为 iPhone 真机 arm64，不支持模拟器。请先准备 Rust 的 rustup，再在 macOS 项目根目录运行 `bash account/ios.sh`。脚本会安装锁定的 Rust 工具链和 iPhone 目标，构建 `account/lib/libpadesk_account.a`。首次构建需联网下载依赖。如需同时运行 Mac 本地账号测试，请改用 `bash account/ios.sh --with-host-tests`。
+0.2.9（6）的账号组件目标为 iPhone 真机 arm64，不支持模拟器。请先准备 Rust 的 rustup，再在 macOS 项目根目录运行 `bash account/ios.sh`。脚本会安装锁定的 Rust 工具链和 iPhone 目标，构建 `account/lib/libpadesk_account.a`。首次构建需联网下载依赖。如需同时运行 Mac 本地账号测试，请改用 `bash account/ios.sh --with-host-tests`。
 
 本地编译需要 macOS、[Xcode](https://developer.apple.com/xcode/system-requirements/) 和 [XcodeGen 2.49.1](https://github.com/yonaskolb/XcodeGen/releases/tag/2.49.1)。进入本目录，在终端选择以下一条命令。首次准备会从 GitHub 下载两份固定版本的框架并校验 SHA-256。不会上传源码或调用 Apple 账号接口。
 

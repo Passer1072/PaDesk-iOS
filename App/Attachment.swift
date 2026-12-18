@@ -1,6 +1,7 @@
 import AVFoundation
 import QuickLook
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct AttachmentRef: Identifiable {
@@ -36,6 +37,34 @@ struct AttachmentRef: Identifiable {
     @MainActor func receive(_ queue: TransferQueue) async throws {
         try await queue.download(item,sender:from,recipient:to,message:originMessage,offer:current(queue))
     }
+
+    enum Tap: String {
+        case photo = "查看大图"
+        case preview = "打开预览"
+        case save = "存储到文件"
+        case receive = "接收此文件，直连时双方会交换网络地址"
+        case resume = "继续接收"
+        case unavailable = "长按查看附件操作"
+    }
+    var canPreview: Bool {
+        guard !item.attachment.isFolder else { return false }
+        if item.isPhoto { return true }
+        let ext = (item.attachment.name as NSString).pathExtension.lowercased()
+        return ["pdf","txt","log","json","wav","mp3","m4a","aac","mp4","mov","m4v","caf"].contains(ext)
+    }
+    @MainActor func tap(in queue: TransferQueue) -> Tap {
+        if let job = queue.find(id) {
+            guard job.ticket.item == item else { return .unavailable }
+            if job.ticket.upload || job.phase == .done {
+                return item.isPhoto ? .photo : (canPreview ? .preview : .save)
+            }
+            if job.phase == .paused || job.phase == .failed { return .resume }
+            return .unavailable
+        }
+        // Legacy cloud files carry no offer. Only a deliberate tap may resolve their status.
+        if canReceive(queue) || queue.offerFor(id,fallback:offer) == nil { return .receive }
+        return .unavailable
+    }
 }
 
 private let offerHint = "发送或接收只同意本次文件直连，双方会交换网络地址。对方离线、直连失败或选择立即发送时，改走加密云端。空间足够时直连成功也会留存云端副本，空间不足则仅直连。"
@@ -45,7 +74,7 @@ struct OfferHelp: View {
 }
 
 /// Used on the message itself, in the transfer list and in attachment details.
-/// Rendering a card only consults metadata. Accept is never tied to .task/onAppear.
+/// Accept is never tied to thumbnail rendering, .task or onAppear.
 struct OfferButtons: View {
     let queue: TransferQueue
     let value: FileOffer
@@ -185,6 +214,19 @@ struct ExportDocument: UIViewControllerRepresentable {
     }
 }
 
+/// Retain verified plaintext only for the life of a system preview or export picker.
+final class PreparedAttachment: Identifiable {
+    let file: AttachmentRef
+    let url: URL
+    private let store: ArchiveStore
+    init(_ file: AttachmentRef, url: URL, store: ArchiveStore) {
+        self.file = file
+        self.url = url
+        self.store = store
+    }
+    deinit { store.release(url) }
+}
+
 private struct PreviewDocument: UIViewControllerRepresentable {
     let url: URL
     func makeCoordinator() -> Source { Source(url) }
@@ -193,12 +235,164 @@ private struct PreviewDocument: UIViewControllerRepresentable {
         viewer.dataSource = context.coordinator
         return viewer
     }
-    func updateUIViewController(_ uiViewController:QLPreviewController,context:Context) {}
+    func updateUIViewController(_ viewer:QLPreviewController,context:Context) {
+        guard context.coordinator.url != url else { return }
+        context.coordinator.url = url
+        viewer.reloadData()
+    }
+    static func dismantleUIViewController(_ viewer:QLPreviewController,coordinator:Source) {
+        viewer.dataSource = nil
+    }
     final class Source: NSObject,QLPreviewControllerDataSource {
-        let url: URL
+        var url: URL
         init(_ url:URL) { self.url = url }
         func numberOfPreviewItems(in controller:QLPreviewController) -> Int { 1 }
         func previewController(_ controller:QLPreviewController,previewItemAt index:Int) -> QLPreviewItem { url as NSURL }
+    }
+}
+
+/// Keep the dismiss control outside Quick Look's navigation and gesture handling.
+/// Tapping the document can hide the system chrome, but never our close button.
+struct AttachmentPreview: View {
+    let desk: Desk
+    let item: DriveItem
+    var documentURL: URL?
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.deskStyle) private var style
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State private var pixels: CGImage?
+    @State private var issue: String?
+
+    var body: some View {
+        VStack(spacing:0) {
+            HStack(spacing:8) {
+                Text(verbatim:item.attachment.name).font(.headline).lineLimit(1)
+                    .truncationMode(.middle).foregroundStyle(style.ink)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                Button { dismiss() } label: {
+                    HStack(spacing:5) {
+                        Image(systemName:"xmark").font(.system(size:17,weight:.semibold))
+                        if !textSize.isAccessibilitySize { Text("关闭").font(.body.weight(.semibold)) }
+                    }
+                    .padding(.horizontal,8).frame(minWidth:44,minHeight:44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).foregroundStyle(style.accent).fixedSize()
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("关闭预览").accessibilityIdentifier("attachment.preview.close")
+                .accessibilitySortPriority(2)
+            }
+            .padding(.horizontal,12).padding(.top,8).padding(.bottom,2)
+            .background(style.panel).zIndex(1)
+            Divider()
+            Group {
+                if item.isPhoto {
+                    if let pixels {
+                        PhotoCanvas(image:pixels) { dismiss() }
+                            .accessibilityLabel(Text(verbatim:item.attachment.name))
+                    } else if let issue { problem(issue) }
+                    else { ProgressView("正在解密校验").tint(style.accent).foregroundStyle(style.ink) }
+                } else if let documentURL {
+                    PreviewDocument(url:documentURL)
+                } else { problem("文件暂不可用") }
+            }
+            .frame(maxWidth:.infinity,maxHeight:.infinity).clipped()
+        }
+        .background(style.paper)
+        .presentationDragIndicator(.visible)
+        .accessibilityAction(.escape) { dismiss() }
+        .task(id:item.id) {
+            guard item.isPhoto else { return }
+            guard item.localPhoto(in:desk.queue) else { issue = "本机副本已移除"; return }
+            do {
+                let result = try await Thumbnails.shared.photo(item.attachment,store:desk.queue.files)
+                try Task.checkCancellation()
+                guard item.localPhoto(in:desk.queue) else { issue = "本机副本已移除"; return }
+                if let result { pixels = result }
+                else { issue = "图片过大或格式不支持，可在附件详情中存储到「文件」后查看" }
+            } catch {
+                if !Task.isCancelled { issue = friendly(error) }
+            }
+        }
+        .onDisappear { pixels = nil }
+    }
+
+    private func problem(_ text: String) -> some View {
+        ScrollView {
+            Text(verbatim:text).foregroundStyle(style.ink).multilineTextAlignment(.center).padding()
+        }.scrollBounceBehavior(.basedOnSize)
+    }
+}
+
+/// Fit the bounded raster to the current safe viewport. Rotation discards the old zoom/offset.
+private struct PhotoCanvas: UIViewRepresentable {
+    let image: CGImage
+    let close: () -> Void
+    func makeUIView(context:Context) -> Canvas { Canvas(frame:.zero) }
+    func updateUIView(_ view:Canvas,context:Context) {
+        view.close = close
+        if view.photo.image?.cgImage !== image {
+            view.photo.image = UIImage(cgImage:image)
+            view.viewport = .zero
+            view.setNeedsLayout()
+        }
+    }
+    static func dismantleUIView(_ view:Canvas,coordinator:()) {
+        view.close = nil
+        view.photo.image = nil
+        view.delegate = nil
+    }
+    final class Canvas: UIScrollView, UIScrollViewDelegate {
+        let photo = UIImageView()
+        var viewport: CGSize = .zero
+        var close: (() -> Void)?
+        override init(frame:CGRect) {
+            super.init(frame:frame)
+            delegate = self
+            minimumZoomScale = 1
+            maximumZoomScale = 6
+            contentInsetAdjustmentBehavior = .never
+            showsHorizontalScrollIndicator = false
+            showsVerticalScrollIndicator = false
+            backgroundColor = .black
+            addSubview(photo)
+            let twice = UITapGestureRecognizer(target:self,action:#selector(zoomPhoto(_:)))
+            twice.numberOfTapsRequired = 2
+            let once = UITapGestureRecognizer(target:self,action:#selector(tapped))
+            once.require(toFail:twice)
+            addGestureRecognizer(twice)
+            addGestureRecognizer(once)
+            isAccessibilityElement = true
+            accessibilityTraits = [.image,.adjustable]
+        }
+        required init?(coder:NSCoder) { nil }
+        func viewForZooming(in scrollView:UIScrollView) -> UIView? { photo }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let image = photo.image, bounds.width > 0, bounds.height > 0 else { return }
+            if viewport != bounds.size {
+                viewport = bounds.size
+                zoomScale = 1
+                let scale = min(viewport.width / image.size.width,viewport.height / image.size.height)
+                photo.frame = CGRect(x:0,y:0,width:image.size.width*scale,height:image.size.height*scale)
+                contentSize = photo.bounds.size
+                contentOffset = .zero
+            }
+            photo.center = CGPoint(x:max(viewport.width,contentSize.width)/2,
+                                   y:max(viewport.height,contentSize.height)/2)
+        }
+        @objc private func tapped() {
+            if zoomScale <= minimumZoomScale { close?() }
+            else { setZoomScale(minimumZoomScale,animated:true) }
+        }
+        @objc private func zoomPhoto(_ tap: UITapGestureRecognizer) {
+            guard zoomScale <= minimumZoomScale else { setZoomScale(minimumZoomScale,animated:true); return }
+            let p = tap.location(in:photo)
+            let w = bounds.width / 2.5, h = bounds.height / 2.5
+            zoom(to:CGRect(x:p.x-w/2,y:p.y-h/2,width:w,height:h),animated:true)
+        }
+        override func accessibilityIncrement() { setZoomScale(min(maximumZoomScale,zoomScale+1),animated:false) }
+        override func accessibilityDecrement() { setZoomScale(max(minimumZoomScale,zoomScale-1),animated:false) }
+        override func accessibilityPerformEscape() -> Bool { close?(); return true }
     }
 }
 
@@ -216,12 +410,6 @@ struct AttachmentView: View {
     @State private var forward = false
     @State private var worker: Task<Void,Never>?
     private var job: TransferJob? { desk.queue.find(file.id) }
-    private var canPreview: Bool {
-        guard !file.item.attachment.isFolder else { return false }
-        let ext = (file.item.attachment.name as NSString).pathExtension.lowercased()
-        return ["png","jpg","jpeg","heic","heif","gif","webp","tiff","pdf","txt","log","json","wav",
-                "mp3","m4a","aac","mp4","mov","m4v","caf"].contains(ext)
-    }
     var body: some View {
         NavigationStack {
             List {
@@ -254,13 +442,15 @@ struct AttachmentView: View {
                         }
                     }
                 }.listRowBackground(style.panel)
-                if let job, job.phase == .done {
+                if let job, job.phase == .done || file.item.localPhoto(in:desk.queue) {
                     Section {
-                        if canPreview {
+                        if file.canPreview {
                             Button(file.item.kind == .voice ? "播放语音" : "打开预览",systemImage:"eye") { open(preview:true) }
                         }
-                        Button("存储到「文件」",systemImage:"square.and.arrow.down") { open(preview:false) }
-                        Button("转发到设备",systemImage:"arrowshape.turn.up.right") { forward = true }
+                        if job.phase == .done {
+                            Button("存储到「文件」",systemImage:"square.and.arrow.down") { open(preview:false) }
+                            Button("转发到设备",systemImage:"arrowshape.turn.up.right") { forward = true }
+                        }
                     }.listRowBackground(style.panel)
                 }
                 if let job, !job.busy {
@@ -280,7 +470,7 @@ struct AttachmentView: View {
                 }
             }
             .sheet(isPresented:$preview,onDismiss:release) {
-                if let exportURL { PreviewDocument(url:exportURL) }
+                AttachmentPreview(desk:desk,item:file.item,documentURL:exportURL).id(file.id)
             }
             .sheet(isPresented:$exporting,onDismiss:release) {
                 if let exportURL { ExportDocument(url:exportURL) { exporting = false } }
@@ -303,6 +493,7 @@ struct AttachmentView: View {
     }
     private func open(preview:Bool) {
         guard !busy else { return }
+        if preview && file.item.isPhoto { self.preview = true; return }
         busy = true
         let store = desk.queue.files, manifest = file.item.attachment
         worker = Task {
