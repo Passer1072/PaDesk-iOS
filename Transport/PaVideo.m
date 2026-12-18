@@ -38,23 +38,29 @@ RTCRtpTransceiver *PaAddVideoReceiver(RTCPeerConnectionFactory *factory, RTCPeer
 void PaAttachRenderer(RTCVideoTrack *track, id<RTCVideoRenderer> renderer) { [track addRenderer:renderer]; }
 void PaDetachRenderer(RTCVideoTrack *track, id<RTCVideoRenderer> renderer) { [track removeRenderer:renderer]; }
 
+// WebRTC exposes heterogeneous NSObject values. Missing or nonnumeric counters
+// must not be messaged as numbers (including when a candidate pair changes).
+static NSNumber *PaCounter(NSObject *value) {
+    return [value isKindOfClass:NSNumber.class] ? (NSNumber *)value : @0;
+}
+
 // Extract only counters. No ICE addresses, credentials or raw reports leave WebRTC.
 void PaReadRemoteStats(RTCPeerConnection *connection, PaStatsHandler completion) {
     [connection statisticsWithCompletionHandler:^(RTCStatisticsReport *report) {
         NSInteger drops = 0, bufferMS = 0, emitted = 0, jitterMS = 0, pathMS = 0;
         for (RTCStatistics *item in report.statistics.allValues) {
-            NSDictionary *fields = item.values;
+            NSDictionary<NSString *, NSObject *> *fields = item.values;
             if ([item.type isEqualToString:@"inbound-rtp"] &&
                 [fields[@"kind"] isEqual:@"video"]) {
-                drops += [fields[@"framesDropped"] integerValue];
-                bufferMS += (NSInteger)(1000.0 * [fields[@"jitterBufferDelay"] doubleValue]);
-                emitted += [fields[@"jitterBufferEmittedCount"] integerValue];
-                jitterMS = (NSInteger)llround(1000.0 * [fields[@"jitter"] doubleValue]);
+                drops += [PaCounter(fields[@"framesDropped"]) integerValue];
+                bufferMS += (NSInteger)(1000.0 * [PaCounter(fields[@"jitterBufferDelay"]) doubleValue]);
+                emitted += [PaCounter(fields[@"jitterBufferEmittedCount"]) integerValue];
+                jitterMS = (NSInteger)llround(1000.0 * [PaCounter(fields[@"jitter"]) doubleValue]);
             } else if ([item.type isEqualToString:@"transport"]) {
-                NSString *selected = fields[@"selectedCandidatePairId"];
+                NSObject *selected = fields[@"selectedCandidatePairId"];
                 if ([selected isKindOfClass:NSString.class]) {
-                    RTCStatistics *pair = report.statistics[selected];
-                    pathMS = (NSInteger)llround(1000.0 * [pair.values[@"currentRoundTripTime"] doubleValue]);
+                    RTCStatistics *pair = report.statistics[(NSString *)selected];
+                    pathMS = (NSInteger)llround(1000.0 * [PaCounter(pair.values[@"currentRoundTripTime"]) doubleValue]);
                 }
             }
         }
