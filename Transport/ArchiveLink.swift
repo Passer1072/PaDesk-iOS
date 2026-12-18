@@ -1,0 +1,69 @@
+import Foundation
+
+/// A failure discards the entire channel. The job resumes only after re-querying acknowledged slots.
+actor ArchiveLink: ArchiveTransport {
+    private let api: API
+    private var line: RTCLine?
+    private var busy = false
+    private var idle: Task<Void, Never>?
+
+    init(api: API) { self.api = api }
+
+    func stop() async { disconnect() }
+    private func disconnect() {
+        idle?.cancel()
+        idle = nil
+        line?.close()
+        line = nil
+    }
+
+    private func open() async throws -> RTCLine {
+        if let line, line.isOpen { return line }
+        disconnect()
+        let link = try RTCLine(remote: false)
+        line = link
+        let sdp = try await link.offer()
+        let answer = try await api.offer(sdp)
+        try await link.connect(answer)
+        return link
+    }
+
+    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int) async throws -> Data {
+        guard !busy else { throw PaError.invalid("其他文件正在传输") }
+        busy = true
+        idle?.cancel()
+        defer { busy = false }
+        do {
+            let link = try await open()
+            let header = try JSONEncoder().encode(request)
+            try link.send(header, on: .archive)
+            if let packet { try await link.sendPacket(packet) }
+            let result = try await withThrowingTaskGroup(of: Data.self) { group in
+                group.addTask {
+                    var response = try ArchiveDecoder(expected: expected)
+                    for try await frame in link.frames {
+                        try Task.checkCancellation()
+                        guard frame.channel == .archive else { throw PaError.mismatch }
+                        if let packet = try response.feed(frame.data, binary: frame.binary) { return packet }
+                    }
+                    throw PaError.disconnected
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(90))
+                    throw PaError.timedOut
+                }
+                defer { group.cancelAll() }
+                guard let data = try await group.next() else { throw PaError.disconnected }
+                return data
+            }
+            idle = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(70)) } catch { return }
+                if !Task.isCancelled { await self?.stop() }
+            }
+            return result
+        } catch {
+            disconnect()
+            throw error
+        }
+    }
+}

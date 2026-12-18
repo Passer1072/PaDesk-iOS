@@ -1,0 +1,68 @@
+name: PaDesk iOS
+on:
+  workflow_dispatch:
+    inputs:
+      share:
+        description: Include the optional Share extension
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    if: github.event.repository.private == true && github.repository == 'Passer1072/PaDesk-iOS'
+    runs-on: macos-26
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check toolchain and install XcodeGen 2.49.1 in runner temp
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          swiftc --version
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --proto-redir '=https' -fsSL --max-time 180 --retry 2 \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o gen.zip
+          echo '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  gen.zip' | shasum -a 256 -c -
+          unzip -q gen.zip
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Build for iPhone without a developer account
+        env:
+          INCLUDE_SHARE: ${{ inputs.share }}
+        run: |
+          set -euo pipefail
+          if [[ "$INCLUDE_SHARE" == true ]]; then
+            bash scripts/build-ipa.sh --share
+          else
+            bash scripts/build-ipa.sh
+          fi
+      - name: Run Swift core tests on macOS
+        run: bash scripts/test-core.sh
+      - name: Verify archive and report digest
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp .build/*/PaDesk-*.ipa out/
+          cd out
+          unzip -tq PaDesk-*.ipa
+          shasum -a 256 PaDesk-*.ipa > SHA256SUMS
+          cat SHA256SUMS
+      - name: Keep only ad hoc build and digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PaDesk-iOS
+          path: out/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0

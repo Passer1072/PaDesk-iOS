@@ -1,0 +1,310 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct Chat: View {
+    enum Mode: String,CaseIterable { case messages = "消息", photos = "照片", files = "文件" }
+    let desk: Desk
+    let model: History
+    var inViewer = false
+    @Environment(Access.self) private var access
+    @Environment(\.deskStyle) private var style
+    @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.verticalSizeClass) private var verticalSize
+    @State private var mode = Mode.messages
+    @State private var searching = false
+    @State private var jumping: String?
+    @State private var pendingDelete: ChatRow?
+    @State private var pendingRetract: ChatRow?
+    @State private var detail: AttachmentRef?
+    @State private var selectedForward: ForwardPicker.Content?
+    @State private var voice = false
+    @State private var choosingRemote = false
+    @State private var sending = false
+    @State private var transfer: TransferJob?
+    @State private var batch: ImportBatch?
+    @State private var importing = false
+    @State private var localError: String?
+    @FocusState private var focused: Bool
+
+    private var peer: Device { desk.peers[model.peer.id] ?? model.peer }
+    private var compact: Bool { verticalSize == .compact || textSize.isAccessibilitySize }
+    private var draft: Draft { desk.draft(peer.id) }
+    private var outgoing: [TransferJob] {
+        desk.queue.jobs.filter { $0.ticket.message?.to == peer.id && $0.phase != .done }
+    }
+
+    var body: some View {
+        @Bindable var model = model
+        VStack(spacing:0) {
+            if !compact && !searching && (style.layout == 2 || mode != .messages) {
+                Picker("内容",selection:$mode) {
+                    ForEach(Mode.allCases,id:\.self) { item in Text(item.rawValue).tag(item) }
+                }.pickerStyle(.segmented).padding(.horizontal,12).padding(.vertical,8)
+            }
+            if searching {
+                HStack {
+                    TextField("搜索已加载消息",text:$model.query).textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled().submitLabel(.search)
+                    Button(action:endSearch) {
+                        Image(systemName:"xmark.circle.fill").iconButton("取消搜索")
+                    }.fixedSize()
+                }.padding(.horizontal,12)
+            }
+            if let issue = model.notice {
+                StatusLine(message:issue) { Task { await model.load(older:model.loaded && model.hasEarlier) } }
+                    .padding(.horizontal,12)
+            }
+            if model.loading { ProgressView().padding(8) }
+            else if !compact && model.hasEarlier && (searching || mode != .messages) {
+                Button(searching ? "搜索更早消息" : "加载更早记录") { Task { await model.load(older:true) } }
+                    .frame(minHeight:44)
+            }
+            contents
+            if !searching {
+                if !compact || !focused { pendingRows }
+                if mode == .messages { composer }
+            }
+        }
+        .background(style.paper.ignoresSafeArea())
+        .navigationTitle(desk.display(peer)).navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden,for:.tabBar)
+        .toolbar {
+            ToolbarItem(placement:.principal) {
+                HStack(spacing:6) {
+                    Circle().fill(peer.online ? style.good : style.muted).frame(width:8,height:8)
+                    Text(verbatim:desk.display(peer)).font(.headline).lineLimit(1)
+                }.accessibilityLabel(Text("\(desk.display(peer))，\(peer.online ? "在线" : "离线")"))
+            }
+            ToolbarItem(placement:.topBarTrailing) { controls }
+        }
+        .onDrop(of:[UTType.fileURL,UTType.data],isTargeted:nil) { providers in
+            receive(providers)
+            return true
+        }
+        .onChange(of:mode) { _,value in if value != .messages { model.setVisible([]) } }
+        .onDisappear { focused = false; model.setVisible([]) }
+        .sheet(item:$detail) { AttachmentView(desk:desk,file:$0) }
+        .sheet(item:$transfer) { job in
+            AttachmentView(desk:desk,file:AttachmentRef(job.ticket.item,from:job.ticket.sender,to:job.ticket.recipient))
+        }
+        .sheet(isPresented:$voice) { VoiceComposer(desk:desk,peer:peer).presentationDetents([.medium,.large]) }
+        .sheet(item:$batch) { ConfirmImport(desk:desk,batch:$0,target:.peer(peer)) }
+        .sheet(isPresented:Binding(get:{ selectedForward != nil },set:{ if !$0 { selectedForward = nil } })) {
+            if let selectedForward { ForwardPicker(desk:desk,content:selectedForward) }
+        }
+        .confirmationDialog("申请共享 \(desk.display(peer)) 的主屏幕",isPresented:$choosingRemote,titleVisibility:.visible) {
+            Button("仅查看") { startRemote(false) }
+            Button("请求鼠标与键盘操作") { startRemote(true) }
+            Button("取消",role:.cancel) {}
+        } message: { Text("每次均须由 Windows 主机批准。批准后将通过直连交换网络地址。") }
+        .alert("撤回消息？",isPresented:Binding(get:{ pendingRetract != nil },set:{ if !$0 { pendingRetract = nil } }),
+               presenting:pendingRetract) { row in
+            Button("取消",role:.cancel) {}
+            Button("撤回",role:.destructive) {
+                desk.perform {
+                    desk.queue.direct?.retract(row.id)
+                    try await desk.api.retract(row.id)
+                    try await model.update(row.id,event:"retract")
+                }
+            }
+        } message: { _ in Text("对方将无法再从聊天下载附件，已保存的副本仍会保留。") }
+        .alert("仅从本机删除？",isPresented:Binding(get:{ pendingDelete != nil },set:{ if !$0 { pendingDelete = nil } }),
+               presenting:pendingDelete) { row in
+            Button("取消",role:.cancel) {}
+            Button("本机删除",role:.destructive) { desk.perform { try await model.removeLocal(row.id) } }
+        } message: { _ in Text("此消息将在本机隐藏。对方的消息和云端归档不受影响。") }
+        .messageAlert($localError)
+    }
+
+    private func endSearch() {
+        model.query = ""
+        searching = false
+    }
+
+    private var controls: some View {
+        Menu {
+            Button("搜索",systemImage:"magnifyingglass") { focused = false; searching = true }
+            Button("加载更早记录",systemImage:"clock.arrow.circlepath") { Task { await model.load(older:true) } }
+                .disabled(!model.hasEarlier || model.loading)
+            Picker("内容",selection:$mode) {
+                ForEach(Mode.allCases,id:\.self) { item in Text(item.rawValue).tag(item) }
+            }
+            if !inViewer && peer.canHost(for:desk.me) {
+                Button("远程桌面",systemImage:"display") { choosingRemote = true }
+            }
+            if !inViewer && style.layout == 3 {
+                Button("全部设备",systemImage:"list.bullet") { desk.closeHistory() }
+            }
+            Button("会话帮助",systemImage:"questionmark.circle") {
+                localError = "上滑加载旧消息。长按气泡可复制、引用或转发。已读仅表示消息被查看。下载后会核对文件完整性，传输中请保持 PaDesk 在前台。"
+            }
+        } label: { Image(systemName:"ellipsis.circle").iconButton("会话菜单") }
+    }
+
+    @ViewBuilder private var contents: some View {
+        if mode == .messages {
+            MessageTable(desk:desk,model:model,rows:model.filtered,style:style,jumpID:jumping,act:act)
+                .frame(maxWidth:.infinity,maxHeight:.infinity)
+                .overlay {
+                    if model.loaded && model.filtered.isEmpty {
+                        ContentUnavailableView(model.query.isEmpty ? "开始聊天" : "未找到消息",systemImage:"bubble.left")
+                            .allowsHitTesting(false)
+                    }
+                }
+        } else {
+            let attachments = model.filtered.reversed().compactMap(AttachmentRef.init).filter {
+                mode == .files || $0.item.kind == .image || $0.item.kind == .video
+            }
+            ScrollView {
+                let count = mode == .photos && textSize < .xxLarge ? 2 : 1
+                LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:10),count:count),spacing:10) {
+                    ForEach(attachments) { item in
+                        Button { detail = item } label: {
+                            VStack {
+                                if mode == .photos { Thumbnail(desk:desk,item:item.item) }
+                                FileCard(desk:desk,item:item.item,thumbnailCaption:mode == .photos)
+                            }.padding(12).background(style.panel,in:RoundedRectangle(cornerRadius:style.radius))
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(12)
+                if attachments.isEmpty { ContentUnavailableView("本页暂无附件",systemImage:"doc") }
+            }.frame(maxWidth:.infinity,maxHeight:.infinity)
+        }
+    }
+
+    @ViewBuilder private var pendingRows: some View {
+        let texts = desk.pending.filter { $0.wire.to == peer.id }
+        if importing { ProgressView("正在读取文件") }
+        if !texts.isEmpty || !outgoing.isEmpty {
+            ScrollView(.horizontal,showsIndicators:false) {
+                HStack {
+                    ForEach(outgoing) { job in
+                        Button { transfer = job } label: {
+                            Label("\(job.ticket.file.name) · \(job.label)",systemImage:job.ticket.item.kind.symbol)
+                                .lineLimit(1).frame(maxWidth:240,minHeight:44)
+                        }
+                    }
+                    ForEach(texts) { record in
+                        Menu {
+                            Button("重试") { desk.retry(record.id) }
+                            Button("移除未发消息",role:.destructive) { desk.perform { try await desk.removePending(record.id) } }
+                        } label: {
+                            Text(verbatim:desk.sendErrors[record.id] ?? "消息排队中").frame(minHeight:44)
+                        }.disabled(desk.sending.contains(record.id))
+                    }
+                }.padding(.horizontal,12)
+            }.background(style.panel)
+        }
+    }
+
+    private var composer: some View {
+        VStack(spacing:5) {
+            if style.layout == 3 && !focused && !inViewer && !compact {
+                ScrollView(.horizontal,showsIndicators:false) {
+                    HStack {
+                        Button("全部设备") { desk.closeHistory() }.frame(minHeight:44)
+                        ForEach(desk.ordered.prefix(8)) { device in
+                            Button { desk.select(device.id) } label: {
+                                Text(verbatim:desk.display(device)).lineLimit(1).padding(.horizontal,12)
+                                    .frame(minHeight:44).background(device.id == peer.id ? style.selected : style.paper,
+                                                                   in:Capsule())
+                            }
+                        }
+                    }.padding(.horizontal,8)
+                }
+            }
+            if let quote = draft.quote {
+                HStack {
+                    Text(verbatim:"引用 · \(quote)").lineLimit(compact ? 1 : 2).foregroundStyle(style.muted)
+                    Spacer()
+                    Button { desk.changeDraft(peer.id,Draft(text:draft.text)) } label: {
+                        Image(systemName:"xmark.circle").iconButton("取消引用")
+                    }
+                }.padding(.leading,12)
+            }
+            HStack(alignment:.bottom,spacing:2) {
+                ImportMenu(desk:desk,target:.peer(peer))
+                TextField("消息",text:Binding(get:{ draft.text },set:{ value in
+                    var edited = desk.draft(peer.id)
+                    edited.text = value
+                    desk.changeDraft(peer.id,edited)
+                }),axis:.vertical).lineLimit(1...(compact ? 2 : 4)).focused($focused).padding(.horizontal,11).padding(.vertical,10)
+                    .background(style.paper,in:RoundedRectangle(cornerRadius:style.radius))
+                    .contextMenu {
+                        PasteButton(supportedContentTypes:[.data,.fileURL],payloadAction:receive)
+                    }
+                if draft.text.isEmpty {
+                    Button { focused = false; voice = true } label: {
+                        Image(systemName:"mic").font(.title3).iconButton("录制语音")
+                    }
+                }
+                if !compact || !draft.text.isEmpty {
+                    Button(action:submit) {
+                        Image(systemName:"arrow.up.circle.fill").font(.title).iconButton("发送")
+                    }
+                    .disabled(draft.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || sending)
+                }
+            }
+        }.padding(.horizontal,6).padding(.vertical,6).background(style.panel)
+    }
+
+    private func submit() {
+        guard !sending, desk.selectedPeer == peer.id else { return }
+        let target = peer.id, message = draft
+        sending = true
+        Task {
+            defer { sending = false }
+            do { try await desk.send(message,to:target,clear:true) } catch { localError = friendly(error) }
+        }
+    }
+    private func receive(_ providers:[NSItemProvider]) {
+        guard !importing, !providers.isEmpty else { return }
+        importing = true
+        let target = peer.id
+        Task {
+            defer { importing = false }
+            do {
+                let received = try await TemporaryImports.dropped(providers)
+                guard desk.selectedPeer == target else { received.release(); return }
+                batch = received
+            } catch { localError = friendly(error) }
+        }
+    }
+    private func startRemote(_ control: Bool) {
+        do {
+            guard desk.selectedPeer == peer.id, access.viewer == nil else { throw PaError.mismatch }
+            let viewer = try Viewer(desk:desk,peer:peer,control:control)
+            focused = false
+            model.foreground(false)
+            access.viewer = viewer
+        } catch { localError = friendly(error) }
+    }
+    private func act(_ action:RowAction,_ row:ChatRow) {
+        switch action {
+        case .open: detail = AttachmentRef(row)
+        case .quote:
+            endSearch()
+            mode = .messages
+            desk.changeDraft(peer.id,Draft(text:draft.text,reply:row.id,quote:String(row.summary.prefix(160))))
+            focused = true
+        case .copy:
+            let value = row.body?.text.isEmpty == false ? row.body?.text ?? "" : row.summary
+            UIPasteboard.general.setItems([["public.utf8-plain-text":value]],options:[.localOnly:true])
+        case .forward:
+            if let file = AttachmentRef(row) {
+                if let job = desk.queue.find(file.id), job.phase == .done { selectedForward = .file(job) }
+                else { detail = file }
+            } else if let body = row.body { selectedForward = .text(body.text) }
+        case .retract: pendingRetract = row
+        case .remove: pendingDelete = row
+        case .jump:
+            guard let id = row.body?.reply_to, model.rows.contains(where:{ $0.id == id }) else {
+                localError = "原消息尚未加载或已被删除"
+                return
+            }
+            endSearch()
+            jumping = id
+            Task { try? await Task.sleep(for:.milliseconds(350)); jumping = nil }
+        }
+    }
+}

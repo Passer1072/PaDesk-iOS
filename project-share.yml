@@ -1,0 +1,27 @@
+include:
+  - project.yml
+targets:
+  PaDesk:
+    dependencies:
+      - target: PaDeskShare
+        embed: true
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: Config/Sharing.entitlements
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) SHARING'
+  PaDeskShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Shared
+      - path: Share
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: '1'
+        PRODUCT_BUNDLE_IDENTIFIER: com.passer1072.PaDesk.Share
+        INFOPLIST_FILE: Config/Share.plist
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) SHARING'
+        CODE_SIGN_ENTITLEMENTS: Config/Sharing.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: '$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks'
