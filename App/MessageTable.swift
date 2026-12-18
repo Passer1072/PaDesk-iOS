@@ -154,9 +154,18 @@ private struct Bubble: View {
                             }.buttonStyle(.plain)
                         }
                         if let file = AttachmentRef(row) {
-                            Button { act(.open,row) } label: {
-                                FileCard(desk:desk,item:file.item)
+                            let offer = file.current(desk.queue)
+                            Button {
+                                if file.canReceive(desk.queue) {
+                                    desk.perform { try await file.receive(desk.queue) }
+                                } else { act(.open,row) }
+                            } label: {
+                                FileCard(desk:desk,item:file.item,offer:offer)
                             }.buttonStyle(.plain)
+                            .accessibilityHint(file.canReceive(desk.queue) ? "接收此文件，直连时双方会交换网络地址" : "查看文件详情")
+                            if let offer {
+                                OfferButtons(queue:desk.queue,value:offer,file:file)
+                            }
                         }
                         if !body.text.isEmpty { Text(verbatim:body.text).textSelection(.enabled) }
                     } else { Label("内容校验失败",systemImage:"exclamationmark.shield") }

@@ -134,6 +134,10 @@ def check() -> None:
                 print("PASS OPAQUE + password change + forced logout + reapproval + member and emergency owner recovery")
             if any(path.endswith("/fallback") for path in routes):
                 print("PASS single encrypted 2 MB HTTPS fallback contract over isolated loopback")
+            if any(path.endswith("/offer/accept") for path in routes):
+                assert all(any(path.endswith("/offer/" + action) for path in routes)
+                           for action in ("cloud", "decline", "cancel", "received"))
+                print("PASS single-file consent, direct block zero, encrypted archive, decline, cancel and retry")
 
 
 if __name__ == "__main__":

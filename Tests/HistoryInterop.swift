@@ -4,7 +4,7 @@ import Foundation
 func historyIntegration(_ root: URL, pipe: TestHarness,
                         a: Device, identityA: Identity, aAPI: API, drive: DriveKey,
                         b: Device, identityB: Identity, bAPI: API, reader: DriveKey,
-                        friend: Account, identityC: Identity, cAPI: API) async throws {
+                        friend: Account, identityC: Identity, cAPI: API) async throws -> DriveKey {
     let c = friend.device
     var pins = Pins()
     for device in try await cAPI.devices() { try pins.verify(device) }
@@ -95,4 +95,5 @@ func historyIntegration(_ root: URL, pipe: TestHarness,
     try expect(!pending.messages.contains { $0.id == ack.id })
     let resumed = try await bAPI.historyUsage()
     try expect(!resumed.chat_custom && resumed.chat_quota_bytes == initial.chat_default_bytes)
+    return otherDrive
 }

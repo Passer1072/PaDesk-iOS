@@ -3,9 +3,9 @@ import Foundation
 // This seam replaces only the Apple data channel. Production Swift code
 // encrypts every signal and block. Real PaCore authorizes each session and GET.
 // It does not model ICE, SCTP bandwidth, radio transitions or iOS suspension.
-private enum DirectCase: String { case normal, interrupted, forged, revoked, localBlock, archiveDenied, suspended }
+enum DirectCase: String { case normal, interrupted, forged, revoked, localBlock, archiveDenied, suspended }
 
-private final class TestPipe: FileTransport, @unchecked Sendable {
+final class TestPipe: FileTransport, @unchecked Sendable {
     private let lock = NSLock()
     private let requester: Bool
     private let test: DirectCase

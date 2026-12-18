@@ -30,7 +30,12 @@ struct Chat: View {
     private var draft: Draft { desk.draft(peer.id) }
     private var staged: [StagedAttachment] { desk.queue.drafts(for:peer) }
     private var outgoing: [TransferJob] {
-        desk.queue.jobs.filter { $0.ticket.message?.to == peer.id && $0.phase != .done }
+        let visible = Set(model.rows.map(\.id))
+        return desk.queue.jobs.filter { job in
+            guard let message = job.ticket.message, message.to == peer.id,
+                  job.phase != .done, job.phase != .closed else { return false }
+            return job.ticket.offer == nil || !visible.contains(message.id)
+        }
     }
 
     var body: some View {
@@ -105,7 +110,7 @@ struct Chat: View {
             Button("取消",role:.cancel) {}
             Button("撤回",role:.destructive) {
                 desk.perform {
-                    desk.queue.direct?.retract(row.id)
+                    desk.queue.retract(row.id)
                     try await desk.api.retract(row.id)
                     try await model.update(row.id,event:"retract")
                 }
@@ -165,7 +170,8 @@ struct Chat: View {
                         Button { detail = item } label: {
                             VStack {
                                 if mode == .photos { Thumbnail(desk:desk,item:item.item) }
-                                FileCard(desk:desk,item:item.item,thumbnailCaption:mode == .photos)
+                                FileCard(desk:desk,item:item.item,thumbnailCaption:mode == .photos,
+                                         offer:item.current(desk.queue))
                             }.padding(12).background(style.panel,in:RoundedRectangle(cornerRadius:style.radius))
                         }.buttonStyle(.plain)
                     }
@@ -249,6 +255,7 @@ struct Chat: View {
                     }
                 }
                 if !compact || !draft.text.isEmpty || !staged.isEmpty {
+                    if desk.queue.transferOffers && !staged.isEmpty { OfferHelp() }
                     Button(action:submit) {
                         Image(systemName:"arrow.up.circle.fill").font(.title).iconButton("发送")
                     }

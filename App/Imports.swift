@@ -306,6 +306,9 @@ struct ConfirmImport: View {
             .onAppear { if position == 0 && text.isEmpty { text = batch.text } }
             .onDisappear { worker?.cancel() }
             .toolbar {
+                if !cloud && !batch.files.isEmpty && desk.queue.transferOffers {
+                    ToolbarItem(placement:.topBarTrailing) { OfferHelp() }
+                }
                 ToolbarItem(placement:.cancellationAction) {
                     Button(running ? "停止" : "取消") {
                         if running { worker?.cancel() }

@@ -80,6 +80,7 @@ struct User: Codable, Equatable, Identifiable {
     var history_sync, chat_bytes, chat_count, chat_quota_bytes, file_quota_bytes: Int?
     var chat_paused: Bool?
     var small_file_bytes: Int?
+    var transfer_offers: Int?
 }
 
 struct Device: Codable, Equatable, Identifiable {
@@ -171,6 +172,7 @@ struct Message: Codable, Identifiable, Equatable {
     var targets: [HistoryTarget]?
     var archive_state, original_from, original_to: String?
     var delivery_expired: Bool?
+    var offer: FileOffer?
     func peer(_ me: String) throws -> String {
         guard Wire.validID(id), from == me || to == me else { throw PaError.mismatch }
         return try Wire.checked(from == me ? to : from)
@@ -273,5 +275,6 @@ struct Library: Decodable {
 struct SessionSignal: Codable {
     let id, from, to, kind, payload: String
     let created_at: Int
+    var transfer_id: String?
 }
 struct SessionDescription: Codable { let type, sdp: String }

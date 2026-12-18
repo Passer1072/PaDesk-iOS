@@ -23,7 +23,9 @@ struct DeviceDetails: View {
         let scope = device.account_friend == true
             ? "好友、备注、置顶和上次使用的好友设备随账号同步。草稿和待发送任务保留在本机。"
             : "当前核心按设备配对。"
-        return scope + "备注仅自己可见。文件直连需两台设备单独授权。好友无法远控或访问你的云盘。"
+        return scope + "备注仅自己可见。" +
+            (desk.queue.transferOffers ? "新附件逐个同意直连。" : "文件直连需两台设备单独授权。") +
+            "好友无法远控或访问你的云盘。"
     }
     private enum Risk: String, Identifiable {
         case allowFiles = "允许与此设备共享直连地址？"
@@ -36,8 +38,8 @@ struct DeviceDetails: View {
         var id: String { rawValue }
         func impact(accountFriend: Bool, synced: Bool) -> String {
             switch self {
-            case .allowFiles: return "仅在双方确认后，两台设备才能为附件直传交换局域网和公网候选地址。请先核对公钥指纹。此操作不会授予云盘或远控权限。"
-            case .stopFiles: return "本机立即停止与此设备的直传。只要归档还可读，下载将继续从家庭服务器取回。对方已获知的地址无法收回。"
+            case .allowFiles: return "双方确认后，两台设备可为旧版归档附件交换网络地址。请先核对公钥指纹。此操作不会授予云盘或远控权限。"
+            case .stopFiles: return "立即停止与此设备的直传，暂停进行中的文件邀请。对方已获知的地址无法收回。"
             case .approve: return "这台设备将可访问账号云盘和已同步的聊天记录、收发消息并发起同账号远控申请。"
                 + (synced ? "已添加的好友会同步到此设备。" : "") + "核对公钥指纹后再批准。"
             case .logout: return "结束这台设备上的会话，保留设备授权。它可以重新登录。"
@@ -73,7 +75,7 @@ struct DeviceDetails: View {
                 } else {
                     if !accountOnly, let peer = desk.peers[device.id], peer.active, peer.id != desk.me.id,
                        peer.user_id == device.user_id, peer.public_key == device.public_key, desk.queue.direct != nil {
-                        Section("附件直传") {
+                        Section(desk.queue.transferOffers ? "旧版归档直传" : "附件直传") {
                             if own {
                                 Text("同账号已批准的设备可通过局域网或公网候选地址直传已归档的聊天附件。")
                             } else {
@@ -185,19 +187,19 @@ struct DeviceDetails: View {
                     return
                 case .logout:
                     guard own, device.id != desk.me.id, fresh.active else { throw PaError.mismatch }
-                    desk.queue.direct?.block(device.id)
+                    desk.queue.block(device.id)
                     desk.historyDirect?.block(device.id)
                     try await desk.api.decide(device.id,.logout)
                 case .revoke:
-                    desk.queue.direct?.block(device.id)
+                    desk.queue.block(device.id)
                     desk.historyDirect?.block(device.id)
                     try await desk.api.decide(device.id,.revoke)
                 case .unlink:
-                    desk.queue.direct?.block(device.id)
+                    desk.queue.block(device.id)
                     try await desk.api.unlink(device.id)
                 case .remove:
                     for peer in desk.peers.values where peer.user_id == device.user_id {
-                        desk.queue.direct?.block(peer.id)
+                        desk.queue.block(peer.id)
                     }
                     try await desk.api.unfriend(device.user_id)
                 case nil:
@@ -278,7 +280,8 @@ struct Invitations: View {
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) { Button("关闭") { dismiss() } }
                 ToolbarItem(placement:.topBarTrailing) {
-                    Help("邀请",friendScope + "文件直连需逐台授权。好友不能远控或管理服务器。成员码用于注册。邀请码只可使用一次，请私下分享。")
+                    Help("邀请",friendScope + (desk.queue.transferOffers ? "新附件逐个同意直连。" : "文件直连需逐台授权。") +
+                         "好友不能远控或管理服务器。成员码用于注册。邀请码只可使用一次，请私下分享。")
                 }
             }
             .alert(pending?.synced == true ? "添加好友？" : "绑定这两台设备？",
@@ -295,9 +298,10 @@ struct Invitations: View {
                     }
                 }
             } message: { choice in
-                Text(choice.synced
-                    ? "双方账号已批准的设备可互发消息和文件，之后批准的设备也会加入。重新配对只恢复本次两台设备的访问。文件直连需逐台授权，不开放远控。"
-                    : "只有当前两台设备可以互发消息和文件。文件直连需单独授权，不开放远控。")
+                Text(verbatim:(choice.synced
+                    ? "双方账号已批准的设备可互发消息和文件，之后批准的设备也会加入。重新配对只恢复本次两台设备的访问。"
+                    : "只有当前两台设备可以互发消息和文件。") +
+                    (desk.queue.transferOffers ? "新附件逐个同意直连。" : "文件直连需单独授权。") + "不开放远控。")
             }
         }
     }

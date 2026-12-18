@@ -97,10 +97,11 @@ struct IndexRow: Codable, Identifiable, Equatable {
     let retracted, archived, available: Bool
     var original_from, original_to, archive_state: String?
     var chat_bytes: Int?
+    var offer: FileOffer?
     var packet: Message {
         Message(id: id, seq: seq, from: from, to: to, body: "", transfer_id: transfer_id,
                 created_at: created_at, read_at: read_at, retracted: retracted, archived: archived,
-                archive_state:archive_state,original_from:original_from,original_to:original_to)
+                archive_state:archive_state,original_from:original_from,original_to:original_to,offer:offer)
     }
     func matches(_ message: Message) -> Bool {
         message.id == id && message.seq == seq && message.from == from && message.to == to &&
@@ -118,7 +119,8 @@ extension Message {
         Message(id: id, seq: seq, from: from, to: to, body: "", transfer_id: transfer_id,
                 created_at: created_at, read_at: read_at ?? read, retracted: retracted, archived: synced ?? archived,
                 archive_state:synced == false ? "cleared" : archive_state,
-                original_from:history?.from ?? original_from,original_to:history?.to ?? original_to)
+                original_from:history?.from ?? original_from,original_to:history?.to ?? original_to,
+                offer:retracted ? nil : offer)
     }
 }
 
@@ -142,6 +144,22 @@ struct ChatRecord: Codable, Identifiable {
         retracted = m.retracted; message = payload
     }
 
+    // Cross-platform backups and history P2P share one portable record.
+    // A tombstone is an explicit null message. Offers and local job state
+    // never grant authority after import and are intentionally not exported.
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(seq, forKey: .seq)
+        try values.encode(from, forKey: .from)
+        try values.encode(to, forKey: .to)
+        try values.encode(transfer_id, forKey: .transfer_id)
+        try values.encode(created_at, forKey: .created_at)
+        try values.encode(read_at, forKey: .read_at)
+        try values.encode(retracted, forKey: .retracted)
+        try values.encode(message, forKey: .message)
+    }
+
     func project(me: Device, roster: [String:Device]) throws -> ChatRow {
         guard me.active, Wire.validID(id), seq > 0, created_at > 0, from != to,
               transfer_id.map(Wire.validID) ?? true, read_at.map({ $0 >= 0 }) ?? true,
@@ -155,7 +173,7 @@ struct ChatRecord: Codable, Identifiable {
         guard (outgoing ? recipient : sender).active else { throw PaError.mismatch }
         let wire = Message(id: id, seq: seq, from: outgoing ? me.id : from, to: outgoing ? to : me.id, body: "",
                            transfer_id: transfer_id, created_at: created_at, read_at: read_at,
-                           retracted: retracted, archived: false)
+                           retracted: retracted, archived: false, original_from: from, original_to: to)
         return ChatRow(message: wire, body: message)
     }
 }

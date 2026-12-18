@@ -15,6 +15,13 @@ actor TestHarness: ControlTransport, SmallFileTransport {
     private(set) var sends = 0
     private(set) var opaqueStarts = 0
     private(set) var fallbackCalls = 0
+    private var loseOfferAck = false
+    func loseNextOfferAck() { loseOfferAck = true }
+    private var offline = false, denied = false
+    // Inject only presence and a single denied grant. Do not alter the
+    // server clock, authentication, filesystem or other offer fields.
+    func reportOfflineOnce() { offline = true }
+    func denyNextGrant() { denied = true }
     func smallFile(_ id:String,token:String,packet:Data?,digest:String) async throws -> (Int,Data,String) {
         fallbackCalls += 1
         let response = try exchange(Query(method:packet == nil ? "GET" : "PUT",
@@ -41,12 +48,25 @@ actor TestHarness: ControlTransport, SmallFileTransport {
         }
         if path == "/devices" { deviceReads += 1 }
         if path == "/conversations?compact=1" { threadReads += 1 }
-        if path.hasPrefix("/transfers/"), path.contains("/direct?") { grants += 1 }
+        if path.hasPrefix("/transfers/"), path.contains("/direct?") {
+            grants += 1
+            if denied { denied = false; throw PaError.api(403,"test_permission_change") }
+        }
         if path == "/sessions", method == "POST" { signals += 1 }
         if path == "/history/fetch" { historyFetches += 1 }
         if path == "/history/batch" { archives += 1 }
         if path == "/messages", method == "POST" { sends += 1 }
         let response = try exchange(Query(method: method, path: path, token: token, body: body, sha: nil))
+        if path == "/messages", method == "POST", loseOfferAck, (200..<300).contains(response.status) {
+            loseOfferAck = false
+            throw PaError.disconnected
+        }
+        if offline, path.hasSuffix("/offer"), method == "GET", response.status == 200,
+           var state = try JSONSerialization.jsonObject(with:response.body) as? [String:Any] {
+            offline = false
+            state["peer_online"] = false
+            return (response.status,try JSONSerialization.data(withJSONObject:state))
+        }
         return (response.status, response.body)
     }
     func chunk(_ header: ArchiveRequest, token: String, data: Data?) throws -> Response {
@@ -183,9 +203,13 @@ func integration(_ root: URL, extended: Bool) async throws {
             try await fallbackIntegration(root,pipe:transport,from:owner.device.id,to:me.id,aAPI:aAPI,bAPI:bAPI)
         }
         if drive.supportsHistory {
-            try await historyIntegration(root,pipe:transport,a:owner.device,identityA:a,aAPI:aAPI,drive:drive,
+            let memberDrive = try await historyIntegration(root,pipe:transport,a:owner.device,identityA:a,aAPI:aAPI,drive:drive,
                                          b:me,identityB:b,bAPI:bAPI,reader:reader,
                                          friend:member,identityC:c,cAPI:cAPI)
+            if owner.user.transfer_offers == 1 {
+                try await offerIntegration(root,pipe:transport,sender:member,key:c,api:cAPI,drive:memberDrive,
+                                           receiver:owner,otherKey:a,otherAPI:aAPI,sibling:bAPI)
+            }
         }
         try await testDirectIntegration(root,pipe:transport,
                                         a:me,identityA:b,aAPI:bAPI,tokenA:second.token!,

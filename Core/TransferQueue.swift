@@ -27,6 +27,13 @@ struct Ticket: Codable, Identifiable {
     // Absent on legacy jobs and personal-drive downloads. Only a validated
     // incoming chat message can authorize opportunistic peer discovery.
     var sourceMessage: String? = nil
+    // Absent on pre-offer tickets. Never reinterpret a restored legacy upload.
+    var offer: FileOffer?
+    var offerAttempted: Bool?
+    var offerPaused: Bool?
+    var peerKey: String?
+    var offered: Bool { message?.offer_size != nil || offer != nil }
+    var endpoint: String { upload ? recipient : sender }
     var created = Wire.now
     var completed = false
     var id: String { item.id }
@@ -43,6 +50,14 @@ struct Ticket: Codable, Identifiable {
         if let sourceMessage {
             guard Wire.validID(sourceMessage), recipient == me.id, sender != me.id else { throw PaError.mismatch }
         }
+        if offered {
+            guard sender != recipient, let peerKey else { throw PaError.mismatch }
+            _ = try Wire.b64(peerKey,length:32)
+            if upload {
+                guard message?.offer_size == file.size, message?.offer_direct == true else { throw PaError.mismatch }
+            } else if sourceMessage == nil { throw PaError.mismatch }
+            try offer?.validate(self)
+        }
     }
 }
 
@@ -50,6 +65,7 @@ struct Ticket: Codable, Identifiable {
 final class TransferJob: Identifiable {
     enum Phase: Equatable {
         case queued, uploading, downloading, committing, checking, paused, failed, done
+        case waiting, connecting, retrying, closed
         var label: String {
             switch self {
             case .queued: return "本机排队"
@@ -60,9 +76,13 @@ final class TransferJob: Identifiable {
             case .paused: return "已暂停"
             case .failed: return "传输失败"
             case .done: return "已校验保存"
+            case .waiting: return "等待传输"
+            case .connecting: return "正在直连"
+            case .retrying: return "已排队，稍后重试"
+            case .closed: return "已结束"
             }
         }
-        var active: Bool { [.uploading,.downloading,.committing,.checking].contains(self) }
+        var active: Bool { [.uploading,.downloading,.committing,.checking,.connecting].contains(self) }
     }
 
     nonisolated let id: String
@@ -73,8 +93,19 @@ final class TransferJob: Identifiable {
     var reason: String?
     var retryOnForeground = false
     var archiveRemoved = false
-    var busy: Bool { phase.active || phase == .queued }
+    var acceptedHere = false
+    var pending: Bool { phase == .waiting || phase == .retrying }
+    var busy: Bool { phase.active || phase == .queued || pending }
     var label: String {
+        if let offer = ticket.offer {
+            if phase == .closed { return offer.terminal ? offer.status : phase.label }
+            if phase == .waiting {
+                if ticket.upload { return offer.status }
+                return offer.directOnly ? "等待直连 · 仅直连" : "等待对方归档"
+            }
+            if phase == .done, ticket.upload, !archiveRemoved { return offer.status }
+            if phase == .uploading, offer.delivered { return "对方已接收 · 正在归档" }
+        }
         if phase == .done && ticket.upload { return archiveRemoved ? "本机副本" : "已归档" }
         return phase.label
     }
@@ -82,7 +113,9 @@ final class TransferJob: Identifiable {
     init(_ ticket: Ticket, restored: Bool = false) {
         id = ticket.id
         self.ticket = ticket
-        phase = ticket.completed ? .done : (restored ? .paused : .queued)
+        let recoverSend = ticket.offered && ticket.upload && ticket.offerPaused != true
+        phase = ticket.completed ? .done : (restored && !recoverSend ? .paused : .queued)
+        if ticket.offer?.terminal == true && !ticket.completed { phase = .closed }
         if ticket.completed { done = ticket.file.size }
     }
 }
@@ -94,6 +127,10 @@ final class TransferQueue {
     let me: Device
     let files: ArchiveStore
     let direct: DirectFiles?
+    let transferOffers: Bool
+    private(set) var offers = [String:FileOffer]()
+    @ObservationIgnored private var poller: Task<Void,Never>?
+    @ObservationIgnored private var pollCursor = 0
     @ObservationIgnored private let api: API
     @ObservationIgnored private let vault: LocalVault
     @ObservationIgnored private let pipe: TransferPipeline
@@ -114,8 +151,9 @@ final class TransferQueue {
     @ObservationIgnored private var peers: [String: Device] = [:]
 
     init(me: Device, identity: Identity, api: API, vault: LocalVault, link: any ArchiveTransport,
-         directFactory: FileTransportFactory? = nil, smallFileBytes: Int? = nil) {
+         directFactory: FileTransportFactory? = nil, smallFileBytes: Int? = nil, transferOffers: Bool = false) {
         self.me = me
+        self.transferOffers = transferOffers
         self.api = api
         self.vault = vault
         self.identity = identity
@@ -153,8 +191,9 @@ final class TransferQueue {
     func devices(_ approved: [String:Device]) {
         peers = approved
         direct?.update(approved)
-        for job in jobs where job.busy && job.ticket.message != nil && peers[job.ticket.recipient]?.active != true {
-            pause(job)
+        for job in jobs where job.busy && (job.ticket.message != nil || job.ticket.offered) {
+            let peer = peers[job.ticket.endpoint]
+            if peer?.active != true || (job.ticket.offered && peer?.public_key != job.ticket.peerKey) { pause(job) }
         }
     }
 
@@ -167,8 +206,10 @@ final class TransferQueue {
                 job.retryOnForeground = false
                 job.phase = .queued
             }
-            pump()
+            pollOffers()
         } else {
+            poller?.cancel()
+            poller = nil
             if let job = find(current) { job.retryOnForeground = true }
             runner?.cancel()
             let link = pipe.link
@@ -231,14 +272,15 @@ final class TransferQueue {
             throw PaError.mismatch
         }
         defer { editing.remove(draft.id) }
-        let sender = me.id, identity = self.identity
+        let sender = me.id, identity = self.identity, offers = transferOffers
         let ticket = try await offload {
             let payload = Payload(id:Wire.id(),from:sender,to:peer.id,kind:draft.item.kind,text:caption.text,
                                   reply_to:caption.reply,quote:caption.quote,attachment:draft.item.attachment)
             let packet = try identity.seal(payload,peerKey:peer.public_key)
-            let outgoing = API.Outbound(id:payload.id,to:peer.id,body:packet,transfer_id:draft.id)
+            let outgoing = API.Outbound(id:payload.id,to:peer.id,body:packet,transfer_id:draft.id,
+                                        offer_size:offers ? draft.item.attachment.size : nil,offer_direct:offers ? true : nil)
             return Ticket(upload:true,sender:sender,recipient:peer.id,item:draft.item,
-                          message:outgoing,entry:try drive.seal(draft.item))
+                          message:outgoing,entry:try drive.seal(draft.item),peerKey:offers ? peer.public_key : nil)
         }
         try checkTarget(peer)
         guard !closed, foreground else { throw CancellationError() }
@@ -256,7 +298,7 @@ final class TransferQueue {
         if let peer { try checkTarget(peer) }
         preparing += 1
         defer { preparing -= 1 }
-        let id = Wire.id(), files = self.files, sender = me, identity = self.identity
+        let id = Wire.id(), files = self.files, sender = me, identity = self.identity, offers = transferOffers
         let file = try await offload { try source(files, id) }
         do {
             try Task.checkCancellation()
@@ -271,10 +313,11 @@ final class TransferQueue {
                     let payload = Payload(id: Wire.id(), from: sender.id, to: peer.id, kind: kind, text: caption.text,
                                           reply_to: caption.reply, quote: caption.quote, attachment: file)
                     let body = try identity.seal(payload, peerKey: peer.public_key)
-                    outbound = API.Outbound(id: payload.id, to: peer.id, body: body, transfer_id: file.id)
+                    outbound = API.Outbound(id:payload.id,to:peer.id,body:body,transfer_id:file.id,
+                                            offer_size:offers ? file.size : nil,offer_direct:offers ? true : nil)
                 }
                 return Ticket(upload: true, sender: sender.id, recipient: peer?.id ?? sender.id,
-                              item: item, message: outbound, entry: entry)
+                              item: item, message: outbound, entry: entry, peerKey:offers ? peer?.public_key : nil)
             }
             try await add(ticket)
         } catch {
@@ -291,15 +334,31 @@ final class TransferQueue {
         }
     }
 
-    func download(_ item: DriveItem, sender: String, recipient: String, message: String? = nil) async throws {
+    func download(_ item: DriveItem, sender: String, recipient: String, message: String? = nil,
+                  offer: FileOffer? = nil) async throws {
         if let job = find(item.id) {
             guard job.ticket.item == item else { throw PaError.mismatch }
             if [.failed,.paused].contains(job.phase) { resume(job) }
             return
         }
         let origin = recipient == me.id && sender != me.id ? message : nil
+        // A projected copy is not the original receiving endpoint. It can only open
+        // a committed cloud copy after an explicit tap, never consent for another device.
+        var offer = offer
+        if offer == nil && transferOffers && origin != nil {
+            // Backups deliberately carry no live consent state. A user tap may
+            // resolve a retained offer or a normal pre-offer cloud archive.
+            do { offer = try await api.fileOffer(item.id) }
+            catch PaError.api(404,_) { }
+        }
+        if let offer {
+            guard !offer.terminal, offer.from == sender, offer.to == recipient, offer.id == item.id,
+                  offer.size == item.attachment.size, origin != nil || offer.stage == .cloud else { throw PaError.noAccess }
+        }
+        let scoped = origin == nil ? nil : offer
         try await add(Ticket(upload:false,sender:sender,recipient:recipient,item:item,
-                             message:nil,entry:nil,sourceMessage:origin))
+                             message:nil,entry:nil,sourceMessage:origin,offer:scoped,
+                             peerKey:scoped == nil ? nil : peers[sender]?.public_key))
     }
 
     private func checkTarget(_ device: Device) throws {
@@ -319,15 +378,21 @@ final class TransferQueue {
 
     func pause(_ job: TransferJob) {
         job.retryOnForeground = false
+        if job.ticket.offered {
+            direct?.forget(job.id)
+            markPaused(job,true)
+        }
         if current == job.id {
             direct?.forget(job.id)
             runner?.cancel()
         }
-        else if job.phase == .queued { job.phase = .paused }
+        else if job.phase == .queued || job.pending { job.phase = .paused }
     }
 
     func resume(_ job: TransferJob) {
         guard [.paused,.failed].contains(job.phase), !closed, current != job.id else { return }
+        if job.ticket.offered { markPaused(job,false) }
+        job.acceptedHere = false
         job.reason = nil
         job.phase = .queued
         pump()
@@ -335,6 +400,9 @@ final class TransferQueue {
 
     func discardLocal(_ job: TransferJob) async throws {
         guard !job.busy, current != job.id else { throw PaError.invalid("请先暂停传输") }
+        guard !job.ticket.upload || job.ticket.offer == nil || job.phase == .done || job.phase == .closed else {
+            throw PaError.invalid("请先取消发送或完成归档")
+        }
         direct?.forget(job.id)
         try await vault.remove(.transfers, job.id)
         jobs.removeAll { $0.id == job.id }
@@ -367,6 +435,10 @@ final class TransferQueue {
         let update: TransferPipeline.Progress = { [weak self] bytes in await self?.progress(job.id, bytes) }
         do {
             try Task.checkCancellation()
+            if ticket.offered {
+                try await performOffer(job,progress:update)
+                return
+            }
             var delivered: Message?
             if ticket.upload {
                 guard let drive, var entry = ticket.entry, drive.knows(entry.key_id) else {
@@ -403,15 +475,370 @@ final class TransferQueue {
             job.phase = .done
             finished?(delivered)
         } catch {
+            if job.phase == .closed { return }
             if Task.isCancelled || error is CancellationError {
                 job.phase = .paused
                 if job.retryOnForeground && foreground { job.retryOnForeground = false; job.phase = .queued }
+            } else if ticket.offered, Self.retryable(error) {
+                job.reason = friendly(error)
+                waitForOffer(job,retry:true)
             } else {
+                if ticket.offered { direct?.forget(job.id); markPaused(job,true) }
                 if case PaError.api(409, "quota_exceeded") = error { quotaFull = true }
                 job.phase = .failed
                 job.reason = friendly(error)
                 failed?(error)
             }
         }
+    }
+}
+
+// MARK: Single-file consent and background archival
+extension TransferQueue {
+    private func markPaused(_ job: TransferJob, _ value: Bool) {
+        job.ticket.offerPaused = value
+        let saved = job.ticket
+        Task { [weak self] in
+            guard let self, find(job.id) === job, job.ticket.offerPaused == value else { return }
+            do { try await vault.save(saved,.transfers,job.id) }
+            catch { failed?(error) }
+        }
+    }
+
+    private static func retryable(_ error: Error) -> Bool {
+        if error is ArchiveUnavailable || ArchiveUnavailable(error) != nil { return true }
+        return (error as? PaError)?.permanent == false
+    }
+
+    private func requireActive(_ job: TransferJob) throws {
+        try Task.checkCancellation()
+        guard foreground, !closed, find(job.id) === job, job.phase != .closed,
+              job.ticket.offerPaused != true else { throw CancellationError() }
+        guard let peer = peers[job.ticket.endpoint], peer.active,
+              peer.public_key == job.ticket.peerKey else { throw PaError.noAccess }
+    }
+
+    private func waitForOffer(_ job: TransferJob, retry: Bool = false) {
+        guard job.phase != .closed, job.ticket.offerPaused != true else { return }
+        job.phase = retry ? .retrying : .waiting
+        guard poller == nil, foreground, !closed else { return }
+        poller = Task { [weak self] in
+            do { try await Task.sleep(for:.seconds(12)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            poller = nil
+            pollOffers()
+        }
+    }
+
+    private func pollOffers() {
+        guard foreground, !closed else { return }
+        let pending = jobs.filter(\.pending)
+        // Event delivery is the fast path. Limit background presence recovery to
+        // one small round even if the sender has hundreds of unanswered files.
+        if !pending.isEmpty {
+            for offset in 0..<min(pending.count,24) {
+                pending[(pollCursor + offset) % pending.count].phase = .queued
+            }
+            pollCursor = (pollCursor + 24) % pending.count
+            if let waiting = pending.first(where:\.pending) {
+                waitForOffer(waiting,retry:waiting.phase == .retrying)
+            }
+        }
+        pump()
+    }
+
+    private func cache(_ value: FileOffer) {
+        if offers.count >= 256, offers[value.id] == nil,
+           let first = offers.min(by:{ $0.value.updated_at < $1.value.updated_at }) {
+            offers[first.key] = nil
+        }
+        offers[value.id] = value
+    }
+
+    @discardableResult private func update(_ value: FileOffer, job: TransferJob) async throws -> FileOffer {
+        try value.validate(job.ticket)
+        try requireActive(job)
+        cache(value)
+        if !value.directNow { direct?.forget(job.id) }
+        if job.ticket.offer != value {
+            job.ticket.offer = value
+            try await vault.save(job.ticket,.transfers,job.id)
+        }
+        if value.terminal { job.phase = .closed; job.reason = nil; return value }
+        try requireActive(job)
+        return value
+    }
+
+    private func performOffer(_ job: TransferJob, progress: @escaping TransferPipeline.Progress) async throws {
+        try requireActive(job)
+        job.reason = nil
+        let ticket = job.ticket
+        var current: FileOffer?
+        if ticket.offer != nil || ticket.offerAttempted == true {
+            do { current = try await api.fileOffer(job.id) }
+            catch PaError.api(404,_) where ticket.upload && ticket.offer == nil { /* No prior ack. */ }
+        }
+        if let outbound = ticket.message, ticket.offer == nil {
+            try requireActive(job)
+            let message: Message
+            if current != nil {
+                // Lost POST acknowledgement: recover the same card without publishing twice.
+                message = try await api.message(outbound.id,history:true)
+            } else {
+                job.ticket.offerAttempted = true
+                try await vault.save(job.ticket,.transfers,job.id)
+                try requireActive(job)
+                message = try await api.deliver(outbound)
+            }
+            guard message.from == me.id, message.to == outbound.to, message.id == outbound.id,
+                  message.transfer_id == job.id, !message.retracted,
+                  let state = current ?? message.offer else { throw PaError.mismatch }
+            current = try await update(state,job:job)
+            finished?(message)
+        }
+        guard let current else { throw PaError.mismatch }
+        let state = try await update(current,job:job)
+        guard !state.terminal else { return }
+        if ticket.upload { try await sendOffer(job,state,progress:progress) }
+        else { try await receiveOffer(job,state,progress:progress) }
+    }
+
+    private func requestCloud(_ job: TransferJob) async throws -> FileOffer {
+        try requireActive(job)
+        do { return try await update(api.fileOffer(job.id,action:.cloud),job:job) }
+        catch PaError.api(409,_) {
+            // Space may have been consumed between checking the offer and reserving it.
+            return try await update(api.fileOffer(job.id),job:job)
+        }
+    }
+
+    private func sendOffer(_ job: TransferJob, _ initial: FileOffer,
+                           progress: @escaping TransferPipeline.Progress) async throws {
+        var state = initial
+        let ticket = job.ticket
+        if state.canRequestCloud && (state.delivered || !state.peer_online) {
+            state = try await requestCloud(job)
+        }
+        if state.terminal { return }
+        if state.stage == .received && !state.can_cloud {
+            try await complete(job)
+            return
+        }
+        if [.waiting,.accepted,.received].contains(state.stage) {
+            if state.directNow { try direct?.provide(ticket.file,offer:state) }
+            waitForOffer(job)
+            return
+        }
+        guard [.cloudRequested,.uploading,.cloud].contains(state.stage) else { throw PaError.mismatch }
+        guard let drive, var entry = ticket.entry, drive.knows(entry.key_id) else {
+            waitForOffer(job,retry:true)
+            return
+        }
+        if entry.key_id != drive.currentID {
+            entry = try drive.seal(drive.open(entry,expected:entry.id))
+        }
+        if state.stage != .cloud {
+            job.phase = .uploading
+            do {
+                try await pipe.upload(ticket.file,sender:ticket.sender,to:ticket.recipient,
+                                      kind:ticket.item.kind,progress:progress)
+            } catch PaError.api(409,"quota_exceeded") {
+                let next = try await update(api.fileOffer(job.id),job:job)
+                if next.directNow { try direct?.provide(ticket.file,offer:next) }
+                waitForOffer(job)
+                return
+            }
+            state = try await update(api.fileOffer(job.id),job:job)
+        }
+        if state.terminal { return }
+        guard state.stage == .cloud else { throw PaError.mismatch }
+        job.phase = .committing
+        try await drive.publish(entry,api:api)
+        try await complete(job)
+    }
+
+    private func receiveOffer(_ job: TransferJob, _ initial: FileOffer,
+                              progress: @escaping TransferPipeline.Progress) async throws {
+        var state = initial
+        let ticket = job.ticket
+        if !job.acceptedHere {
+            state = try await update(api.fileOffer(job.id,action:.accept),job:job)
+            if state.terminal { return }
+            guard state.accepted else { throw PaError.noAccess }
+            job.acceptedHere = true
+        }
+        guard state.accepted else { throw PaError.noAccess }
+        var verified = false
+        if state.directNow {
+            job.phase = .connecting
+            do {
+                if ticket.file.chunks == 0 {
+                    let store = files
+                    try await offload { try store.verify(ticket.file) }
+                } else {
+                    guard let direct else { throw PaError.disconnected }
+                    let peerProgress: TransferPipeline.Progress = { [weak self] bytes in
+                        await self?.directProgress(job.id,bytes)
+                        await progress(bytes)
+                    }
+                    try await direct.receiveOffer(ticket.file,grant:state,progress:peerProgress)
+                }
+                verified = true
+            } catch {
+                try requireActive(job)
+                let latest = try await update(api.fileOffer(job.id),job:job)
+                if latest.terminal { return }
+                // A sender can choose immediate archival during ICE setup. Only follow
+                // that existing transition or a genuine transport failure.
+                if latest.directNow {
+                    guard ArchiveUnavailable(error) != nil else { throw error }
+                    if !latest.can_cloud { waitForOffer(job); return }
+                    state = try await requestCloud(job)
+                } else {
+                    guard [.cloudRequested,.uploading,.cloud].contains(latest.stage),
+                          (error as? PaError) == .noAccess || ArchiveUnavailable(error) != nil else { throw error }
+                    state = latest
+                }
+            }
+        } else if state.delivered {
+            // The received acknowledgement can have arrived even if its response was lost.
+            let store = files
+            verified = (try? await offload { try store.verify(ticket.file); return true }) == true
+        }
+        if !verified {
+            if state.terminal { return }
+            if state.stage == .received && !state.can_cloud {
+                throw PaError.invalid("仅直连文件没有可用的云端副本")
+            }
+            guard state.stage == .cloud else { waitForOffer(job); return }
+            job.phase = .downloading
+            try await pipe.download(ticket.file,sender:ticket.sender,to:ticket.recipient,
+                                    kind:ticket.item.kind,progress:progress)
+        }
+        try requireActive(job)
+        job.phase = .checking
+        let receipt = try await update(api.fileOffer(job.id,action:.received),job:job)
+        guard receipt.delivered else { throw PaError.mismatch }
+        try await complete(job)
+    }
+
+    private func complete(_ job: TransferJob) async throws {
+        try requireActive(job)
+        direct?.forget(job.id)
+        job.ticket.completed = true
+        try await vault.save(job.ticket,.transfers,job.id)
+        job.done = job.ticket.file.size
+        job.phase = .done
+        finished?(nil)
+    }
+}
+
+// MARK: Offer actions and event recovery
+extension TransferQueue {
+    func offerFor(_ id: String, fallback: FileOffer? = nil) -> FileOffer? {
+        let saved = find(id)?.ticket.offer
+        let cached = offers[id] ?? saved
+        if let fallback, fallback.updated_at > (cached?.updated_at ?? 0) { return fallback }
+        return cached ?? fallback
+    }
+
+    func sendNow(_ job: TransferJob) async throws {
+        guard job.ticket.upload, job.ticket.offer?.canRequestCloud == true, job.pending else {
+            throw PaError.noAccess
+        }
+        let state = try await requestCloud(job)
+        guard !state.terminal else { return }
+        if job.pending { job.phase = .queued; pump() }
+    }
+
+    func stopOffer(_ value: FileOffer) async throws {
+        let sending = value.from == me.id
+        guard foreground, !closed, sending || value.to == me.id,
+              value.canDecline || (sending && value.stage == .cloudRequested) else { throw PaError.noAccess }
+        let job = find(value.id)
+        if let job {
+            try value.validate(job.ticket)
+            if job.busy { pause(job) }
+        }
+        let state = try await api.fileOffer(value.id,action:sending ? .cancel : .decline)
+        guard state.id == value.id, state.from == value.from, state.to == value.to,
+              state.message_id == value.message_id, state.size == value.size, state.terminal else {
+            throw PaError.mismatch
+        }
+        try await closeOffer(state,job:job)
+    }
+
+    private func closeOffer(_ state: FileOffer, job: TransferJob?) async throws {
+        cache(state)
+        direct?.forget(state.id)
+        guard let job else { return }
+        if current == job.id { runner?.cancel() }
+        job.ticket.offer = state
+        job.ticket.offerPaused = true
+        job.retryOnForeground = false
+        job.reason = nil
+        if !job.ticket.completed { job.phase = .closed }
+        if state.stage == .deleted { job.archiveRemoved = true }
+        try await vault.save(job.ticket,.transfers,job.id)
+    }
+
+    func retract(_ id: String) {
+        direct?.retract(id)
+        for job in jobs where job.ticket.offered && (job.ticket.message?.id == id || job.ticket.sourceMessage == id) {
+            if job.ticket.completed { continue }
+            pause(job)
+            job.phase = .closed
+        }
+    }
+
+    func block(_ peer: String) {
+        direct?.block(peer)
+        for job in jobs where job.ticket.offered && job.ticket.endpoint == peer && job.busy { pause(job) }
+    }
+
+    func offerChanged(_ notice: Event) async throws {
+        guard foreground, !closed, transferOffers, Wire.validID(notice.id), Wire.validID(notice.peer) else { return }
+        let state = try await api.fileOffer(notice.id)
+        guard state.id == notice.id, foreground, !closed else { return }
+        let job = find(state.id)
+        if let job, job.ticket.offered { try state.validate(job.ticket) }
+        let scopedJob = job?.ticket.offered == true ? job : nil
+        if state.terminal { try await closeOffer(state,job:scopedJob); return }
+        cache(state)
+        if !state.directNow { direct?.forget(state.id) }
+        guard let job = scopedJob else { return }
+        if job.phase == .done || job.phase == .paused {
+            job.ticket.offer = state
+            try await vault.save(job.ticket,.transfers,job.id)
+        } else if job.pending {
+            job.phase = .queued
+            pump()
+        }
+    }
+
+    func expectsSignal(_ peer: String) -> Bool {
+        jobs.contains { $0.ticket.offered && $0.busy && $0.ticket.endpoint == peer }
+    }
+
+    func receiveSignal(_ notice: Event, envelope: SessionSignal) async {
+        guard let direct, foreground, !closed else { return }
+        if let id = envelope.transfer_id {
+            guard let job = find(id), job.ticket.offered, job.busy,
+                  job.ticket.endpoint == notice.peer, envelope.from == notice.peer else { return }
+            // The first SDP may be delivered in the same poll as the acceptance,
+            // before a busy archive queue has had a chance to arm a source.
+            if job.ticket.upload {
+                if !direct.provides(id) {
+                    do {
+                        let value = try await api.fileOffer(id)
+                        try value.validate(job.ticket)
+                        try requireActive(job)
+                        guard value.directNow else { return }
+                        try direct.provide(job.ticket.file,offer:value)
+                    } catch { return }
+                }
+            } else if !job.acceptedHere { return }
+        }
+        direct.receive(notice,envelope:envelope)
     }
 }

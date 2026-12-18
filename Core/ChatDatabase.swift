@@ -167,7 +167,11 @@ actor ChatDatabase {
             if old.message.retracted || (preserve && !m.retracted) { return false }
             guard m.retracted || old.body == incoming.body else { throw PaError.mismatch }
         }
-        let stored = ChatRow(message: m.metadata(read: old?.message.read_at), body: incoming.body, imported: incoming.imported)
+        var metadata = m.metadata(read:old?.message.read_at)
+        if !m.retracted, metadata.offer == nil, m.transfer_id == old?.message.transfer_id {
+            metadata.offer = old?.message.offer
+        }
+        let stored = ChatRow(message:metadata,body:incoming.body,imported:incoming.imported)
         if old == stored { return false }
         let packet = try Crypto.encrypt(JSONEncoder().encode(stored), key: key, context: "\(scope)/\(id)/\(peer)/\(m.seq)")
         try run("INSERT INTO chats(id,peer,seq,packet) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET packet=excluded.packet",

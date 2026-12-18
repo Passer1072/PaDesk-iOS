@@ -7,6 +7,7 @@ struct AttachmentRef: Identifiable {
     let item: DriveItem
     let from, to: String
     private(set) var originMessage: String?
+    private(set) var offer: FileOffer?
     var id: String { item.id }
     init(_ item: DriveItem, from: String, to: String) { self.item = item; self.from = from; self.to = to }
     init?(_ row: ChatRow) {
@@ -14,6 +15,94 @@ struct AttachmentRef: Identifiable {
         self.init(DriveItem(id:manifest.id,kind:body.kind,attachment:manifest),
                   from:row.originalFrom,to:row.originalTo)
         if !row.message.retracted && !row.projected { originMessage = row.message.id }
+        if let value = row.message.offer,
+           (try? value.validate(manifest,from:from,to:to,message:row.message.id)) != nil { offer = value }
+    }
+
+    @MainActor func current(_ queue: TransferQueue) -> FileOffer? {
+        guard let state = queue.offerFor(id,fallback:offer), state.from == from, state.to == to,
+              state.message_id == (originMessage ?? offer?.message_id), state.size == item.attachment.size else {
+            return nil
+        }
+        return state
+    }
+
+    @MainActor func canReceive(_ queue: TransferQueue) -> Bool {
+        guard let value = current(queue), !value.terminal, queue.find(id) == nil else { return false }
+        if value.stage == .cloud { return true }
+        return originMessage != nil && to == queue.me.id && (!value.delivered || value.can_cloud)
+    }
+
+    @MainActor func receive(_ queue: TransferQueue) async throws {
+        try await queue.download(item,sender:from,recipient:to,message:originMessage,offer:current(queue))
+    }
+}
+
+private let offerHint = "发送或接收只同意本次文件直连，双方会交换网络地址。对方离线、直连失败或选择立即发送时，改走加密云端。空间足够时直连成功也会留存云端副本，空间不足则仅直连。"
+
+struct OfferHelp: View {
+    var body: some View { Help("单文件直连",offerHint) }
+}
+
+/// Used on the message itself, in the transfer list and in attachment details.
+/// Rendering a card only consults metadata. Accept is never tied to .task/onAppear.
+struct OfferButtons: View {
+    let queue: TransferQueue
+    let value: FileOffer
+    var file: AttachmentRef?
+    @State private var busy = false
+    @State private var issue: String?
+    @State private var stopping = false
+    private var sending: Bool { queue.me.id == value.from }
+    private var job: TransferJob? { queue.find(value.id) }
+    private var receive: Bool { file?.canReceive(queue) == true }
+    private var sendNow: Bool { sending && job?.pending == true && value.canRequestCloud }
+    private var canStop: Bool {
+        if sending { return value.canDecline || value.stage == .cloudRequested }
+        return value.to == queue.me.id && value.canDecline
+    }
+    var body: some View {
+        if !value.terminal && (receive || sendNow || canStop) {
+            VStack(alignment:.leading,spacing:4) {
+                ViewThatFits(in:.horizontal) {
+                    HStack(spacing:6) { actions }.fixedSize(horizontal:true,vertical:false)
+                    VStack(alignment:.leading,spacing:4) { actions }
+                }
+                if let issue { Text(verbatim:issue).font(.callout).foregroundStyle(.orange) }
+            }
+            .disabled(busy)
+            .confirmationDialog(sending ? "取消发送这个文件？" : "拒收这个文件？",
+                                isPresented:$stopping,titleVisibility:.visible) {
+                Button(sending ? "取消发送" : "拒收",role:.destructive) { run { try await queue.stopOffer(value) } }
+                Button("返回",role:.cancel) {}
+            }
+        }
+    }
+    @ViewBuilder private var actions: some View {
+        if receive, let file {
+            Button(value.to == queue.me.id ? "接收" : "下载") { run { try await file.receive(queue) } }
+                .buttonStyle(.borderedProminent).frame(minHeight:44)
+                .accessibilityHint(offerHint)
+        }
+        if sendNow, let job {
+            Button("立即发送") { run { try await queue.sendNow(job) } }
+                .buttonStyle(.bordered).frame(minHeight:44)
+                .accessibilityHint("通过云端归档，对方仍需点击接收")
+        }
+        if canStop {
+            Button(sending ? "取消发送" : "拒收") { stopping = true }.buttonStyle(.bordered).frame(minHeight:44)
+        }
+        if receive && (value.directNow || value.stage == .waiting) { OfferHelp() }
+    }
+    private func run(_ action: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        issue = nil
+        Task {
+            defer { busy = false }
+            do { try await action() }
+            catch { issue = friendly(error) }
+        }
     }
 }
 
@@ -21,10 +110,12 @@ struct FileCard: View {
     let desk: Desk
     let item: DriveItem
     var thumbnailCaption = false
+    var offer: FileOffer?
     @Environment(\.deskStyle) private var style
     @Environment(\.dynamicTypeSize) private var textSize
     var body: some View {
         let job = desk.queue.find(item.id)
+        let status = job?.label ?? offer?.label(for:desk.me.id) ?? "已归档"
         HStack(spacing: 8) {
             if !thumbnailCaption && textSize < .xxLarge {
                 if style.layout == 1 { Capsule().fill(style.accent).frame(width:4) }
@@ -33,14 +124,15 @@ struct FileCard: View {
             VStack(alignment:.leading,spacing:5) {
                 Text(verbatim:item.attachment.name).font(thumbnailCaption ? .subheadline.weight(.semibold) : .headline)
                     .lineLimit(thumbnailCaption ? 2 : 3).truncationMode(.middle)
-                Text(verbatim:"\(sizeText(item.attachment.size)) · \(job?.label ?? "已归档")")
+                Text(verbatim:"\(sizeText(item.attachment.size)) · \(status)")
                     .font(thumbnailCaption ? .footnote : .subheadline).lineLimit(2)
                 if let job, job.phase.active {
                     ProgressView(value:Double(job.done),total:Double(max(1,job.ticket.file.size)))
                 }
             }.frame(maxWidth:.infinity,alignment:.leading)
             if !thumbnailCaption {
-                Image(systemName: job?.phase == .done ? "checkmark.circle" : "arrow.down.circle")
+                Image(systemName: job?.phase == .done ? "checkmark.circle" :
+                        (offer?.terminal == true ? "minus.circle" : "arrow.down.circle"))
             }
         }
         .frame(maxWidth:.infinity,minHeight:54,alignment:.leading).contentShape(Rectangle())
@@ -59,11 +151,14 @@ struct TaskControls: View {
                 Text(job.label).frame(maxWidth:.infinity,alignment:.leading)
                 if job.busy {
                     Button("暂停") { queue.pause(job) }.buttonStyle(.bordered).fixedSize()
-                } else if job.phase != .done {
+                } else if job.phase == .paused || job.phase == .failed {
                     Button(job.phase == .failed ? "重试" : "继续") { queue.resume(job) }.buttonStyle(.bordered).fixedSize()
                 }
             }
-            if job.phase != .done {
+            if let offer = job.ticket.offer, job.phase != .done && job.phase != .closed {
+                OfferButtons(queue:queue,value:offer)
+            }
+            if job.phase != .done && job.phase != .closed && !job.pending {
                 ProgressView(value:Double(job.done),total:Double(max(1,job.ticket.file.size)))
                 Text(verbatim:"\(sizeText(job.done)) / \(sizeText(job.ticket.file.size))").monospacedDigit()
             }
@@ -131,7 +226,8 @@ struct AttachmentView: View {
         NavigationStack {
             List {
                 Section {
-                    FileCard(desk:desk,item:file.item)
+                    let value = file.current(desk.queue)
+                    FileCard(desk:desk,item:file.item,offer:value)
                     if file.item.attachment.isFolder {
                         NavigationLink("目录 · \(file.item.attachment.entries.count) 项") {
                             List(file.item.attachment.entries,id:\.path) { entry in
@@ -145,12 +241,13 @@ struct AttachmentView: View {
                         if !job.ticket.upload && job.directBytes > 0 {
                             LabeledContent("本次设备直传",value:sizeText(job.directBytes))
                         }
+                    } else if let value {
+                        OfferButtons(queue:desk.queue,value:value,file:file)
                     } else {
                         Button("下载并校验",systemImage:"arrow.down.circle") {
                             Task {
                                 do {
-                                    try await desk.queue.download(file.item,sender:file.from,recipient:file.to,
-                                                                  message:file.originMessage)
+                                    try await file.receive(desk.queue)
                                 }
                                 catch let issue { error = friendly(issue) }
                             }
@@ -264,7 +361,11 @@ struct ForwardPicker: View {
                         } catch { notice = friendly(error) }
                     }
                 }
-            } message: { target in Text(verbatim:desk.target(target)) }
+            } message: { target in
+                if case .file = content, desk.queue.transferOffers {
+                    Text(verbatim:desk.target(target) + "\n" + offerHint)
+                } else { Text(verbatim:desk.target(target)) }
+            }
         }
     }
 }
@@ -302,7 +403,10 @@ struct VoiceComposer: View {
                             Button("重录") { Task { await start() } }.buttonStyle(.bordered)
                             Button("试听",systemImage:"play.fill") { play() }.buttonStyle(.bordered)
                         }
-                        Button("发送语音") { send() }.buttonStyle(PrimaryAction())
+                        HStack {
+                            Button("发送语音") { send() }.buttonStyle(PrimaryAction())
+                            if desk.queue.transferOffers { OfferHelp() }
+                        }
                     } else {
                         Button("开始录音",systemImage:"mic.fill") { Task { await start() } }.buttonStyle(PrimaryAction())
                     }

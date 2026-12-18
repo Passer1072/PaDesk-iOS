@@ -112,6 +112,13 @@ func testChatStorage(_ root: URL) async throws {
     let m = values[0].message
     let tombstone = IndexRow(id: m.id, seq: m.seq, from: m.from, to: m.to, created_at: m.created_at,
                              transfer_id: nil, read_at: nil, retracted: true, archived: false, available: false)
+    let erased = ChatRecord(message:tombstone.packet,payload:nil)
+    let projected = try erased.project(me:sibling,roster:roster)
+    let reexported = ChatRecord(message:projected.message,payload:projected.body)
+    let data = try JSONEncoder().encode(reexported)
+    let fields = try JSONSerialization.jsonObject(with:data) as? [String:Any]
+    try expect(fields?["message"] is NSNull && fields?["transfer_id"] is NSNull && fields?["read_at"] is NSNull)
+    try expect(reexported.from == m.from && reexported.to == m.to && projected.message.to == sibling.id)
     _ = try await db.reconcile([tombstone], expected: 0)
     do { try await db.clear(before); throw CheckFailure(line: #line) } catch is PaError {}
     let candidate = try await db.preview()

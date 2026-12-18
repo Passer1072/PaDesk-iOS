@@ -361,6 +361,8 @@ struct API: Sendable {
     struct Outbound: Codable, Equatable, Identifiable {
         let id, to, body: String
         let transfer_id: String?
+        var offer_size: Int?
+        var offer_direct: Bool?
     }
     func deliver(_ draft: Outbound) async throws -> Message {
         let message: Message = try await post("/messages", draft)
@@ -422,11 +424,13 @@ struct API: Sendable {
         try await action("/sessions", ["id": Wire.checked(id), "to": Wire.checked(peer),
                                       "kind":"remote", "payload":encrypted])
     }
-    func sendFileSignal(_ signal: FileSignal, encrypted: String) async throws {
+    func sendFileSignal(_ signal: FileSignal, encrypted: String, offer: Bool = false) async throws {
         guard signal.kind == "files", signal.v == 1, signal.from != signal.to,
               !encrypted.isEmpty, encrypted.utf8.count <= 110_000 else { throw PaError.mismatch }
-        try await action("/sessions", ["id":Wire.checked(signal.id),"to":Wire.checked(signal.to),
-                                      "kind":"files","payload":encrypted])
+        var body = ["id":try Wire.checked(signal.id),"to":try Wire.checked(signal.to),
+                    "kind":"files","payload":encrypted]
+        if offer { body["transfer_id"] = try Wire.checked(signal.tid) }
+        try await action("/sessions", body)
     }
     func fileGrant(_ route: FileRoute) async throws -> FileGrant {
         guard route.valid else { throw PaError.mismatch }

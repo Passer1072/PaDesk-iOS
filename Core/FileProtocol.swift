@@ -64,6 +64,7 @@ struct FileSignal: Codable, Sendable {
         let msg = try identity.open(Self.self, packet: signal.payload, peerKey: peer.public_key)
         guard msg.v == 1, msg.kind == "files", msg.id == notice.id,
               msg.from == peer.id, msg.to == me.id, fresh.contains(msg.at),
+              signal.transfer_id == nil || signal.transfer_id == msg.tid,
               [msg.mid,msg.sid,msg.tid].allSatisfy(Wire.validID), msg.sid != msg.id
         else { throw PaError.mismatch }
         switch msg.t {

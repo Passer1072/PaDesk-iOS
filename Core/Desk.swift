@@ -126,7 +126,8 @@ final class Desk {
             DirectHistory(me:account.device,identity:identity,api:api,store:vault.chats,factory:$0)
         }
         queue = TransferQueue(me:account.device,identity:identity,api:api,vault:vault,
-                              link:link,directFactory:directFactory,smallFileBytes:account.user.small_file_bytes)
+                              link:link,directFactory:directFactory,smallFileBytes:account.user.small_file_bytes,
+                              transferOffers:account.user.transfer_offers == 1)
         queue.finished = { [weak self] message in
             guard let self else { return }
             cloudVersion += 1
@@ -453,13 +454,21 @@ final class Desk {
                 if history?.peer.id == event.peer { timelineChanged = true }
                 continue
             }
+            if event.type == "offer" {
+                do { try await queue.offerChanged(event) }
+                catch PaError.api(404,_) { continue }
+                catch PaError.api(403,_) { continue }
+                if history?.peer.id == event.peer { timelineChanged = true }
+                continue
+            }
             if event.type == "signal" {
                 var incoming = event
-                if incoming.signal == nil, queue.direct?.eligible(event.peer) == true || historyDirect?.eligible(event.peer) == true {
+                if incoming.signal == nil, queue.direct?.eligible(event.peer) == true ||
+                    queue.expectsSignal(event.peer) || historyDirect?.eligible(event.peer) == true {
                     incoming.signal = try? await api.signal(event.id)
                 }
                 if let envelope = incoming.signal, envelope.kind == "files" {
-                    queue.direct?.receive(incoming,envelope:envelope)
+                    await queue.receiveSignal(incoming,envelope:envelope)
                 } else if let envelope = incoming.signal, envelope.kind == "history" {
                     historyDirect?.receive(incoming,envelope:envelope)
                 } else {
@@ -467,7 +476,7 @@ final class Desk {
                 }
                 continue
             }
-            if event.type == "retract" { queue.direct?.retract(event.id) }
+            if event.type == "retract" { queue.retract(event.id) }
             if event.type == "message" { migrate = true }
             compact = true
             if let history, history.peer.id == event.peer, ["message","read","retract"].contains(event.type),
@@ -499,7 +508,7 @@ final class Desk {
         guard let current = peers[peer.id], current.active, current.user_id == peer.user_id,
               current.public_key == peer.public_key, current.user_id != me.user_id,
               !stopped, let direct = queue.direct else { throw PaError.mismatch }
-        if !allow { direct.block(peer.id) }
+        if !allow { queue.block(peer.id) }
         _ = try await api.direct(peer.id,allow:allow)
         try await refreshDevices()
         if allow { direct.unblock(peer.id) }
