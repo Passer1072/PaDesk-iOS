@@ -46,6 +46,7 @@ targets:
         ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: NO
         SWIFT_INCLUDE_PATHS[sdk=iphoneos*]: '$(inherited) "$(SRCROOT)/.vendor/swift-sodium-0.11.0/Clibsodium.xcframework/ios-arm64_arm64e/Headers/Clibsodium"'
         SWIFT_INCLUDE_PATHS[sdk=iphonesimulator*]: '$(inherited) "$(SRCROOT)/.vendor/swift-sodium-0.11.0/Clibsodium.xcframework/ios-arm64_arm64e_x86_64-simulator/Headers/Clibsodium"'
+        LIBRARY_SEARCH_PATHS[sdk=iphoneos*]: '$(inherited) "$(SRCROOT)/account/lib"'
         LD_RUNPATH_SEARCH_PATHS: '$(inherited) @executable_path/Frameworks'
     dependencies:
       - framework: .vendor/swift-sodium-0.11.0/Clibsodium.xcframework
@@ -55,6 +56,7 @@ targets:
         embed: true
         codeSign: true
       - sdk: Metal.framework
+      - sdk: Security.framework
       - sdk: libsqlite3.tbd
       - framework: account/lib/libpadesk_account.a
         embed: false
