@@ -61,18 +61,28 @@ private struct Conversations: View {
     let inboxCount: Int
     let showInbox: () -> Void
     @Environment(\.deskStyle) private var style
+    @Environment(\.dynamicTypeSize) private var textSize
     @State private var query = ""
     @State private var invite = false
     @State private var details: Device?
+    @State private var managing: Device?
+    @State private var expandedOwner: String?
+    private var term: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
+    private var large: Bool { textSize >= .xxLarge }
     private func matches(_ device: Device) -> Bool {
-        query.isEmpty || [device.name,device.username,device.alias ?? ""].contains { $0.localizedCaseInsensitiveContains(query) }
-    }
-    private var people: [String] {
-        var known: Set<String> = []
-        return desk.friends.filter(matches).compactMap { known.insert($0.user_id).inserted ? $0.user_id : nil }
+        term.isEmpty || [device.name,device.username,device.alias ?? "",device.platform,desk.display(device)]
+            .contains { $0.localizedCaseInsensitiveContains(term) }
     }
 
     var body: some View {
+        let all = desk.ordered
+        let devices = all.filter(matches)
+        let own = devices.filter { $0.user_id == desk.user.id }
+        let friends = devices.filter { $0.user_id != desk.user.id }
+        let groups = Dictionary(grouping: friends, by: \.user_id)
+        // A device search narrows navigation, not the account's unread or presence indicators.
+        let allGroups = term.isEmpty ? groups : Dictionary(grouping: all, by: \.user_id)
+        let threads = Dictionary(desk.threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         NavigationStack {
             List {
                 if let status = desk.status {
@@ -83,30 +93,37 @@ private struct Conversations: View {
                         .frame(minHeight:44).listRowBackground(style.panel)
                 }
                 if !desk.ready && desk.status == nil { ProgressView().frame(maxWidth:.infinity) }
-                if desk.ready && desk.ordered.isEmpty {
+                if desk.ready && all.isEmpty {
                     ContentUnavailableView {
                         Label("还没有其他设备", systemImage:"laptopcomputer.and.iphone")
                     } actions: {
                         Button("添加好友") { invite = true }.buttonStyle(.bordered)
                     }.listRowBackground(Color.clear)
                 }
-                if !desk.own.filter(matches).isEmpty {
+                if desk.ready && !term.isEmpty && devices.isEmpty && !all.isEmpty {
+                    ContentUnavailableView.search(text:term).listRowBackground(Color.clear)
+                }
+                if !own.isEmpty {
                     Section("我的设备") {
-                        ForEach(desk.own.filter(matches)) { device in row(device) }
+                        ForEach(own) { device in row(device, thread:threads[device.id]) }
                     }
                 }
-                if !people.isEmpty {
+                if !friends.isEmpty {
                     Section("好友") {
-                        ForEach(people, id:\.self) { owner in
-                            let group = desk.friends.filter { $0.user_id == owner && matches($0) }
-                            if let first = group.first {
-                                HStack {
-                                    Label { Text(verbatim: desk.ownerLabel(first)).font(.headline) }
-                                        icon: { Image(systemName:"person.circle.fill").foregroundStyle(style.accent) }
-                                    Spacer()
-                                    Button("管理") { details = first }.buttonStyle(.borderless).frame(minHeight:44)
-                                }.listRowBackground(style.paper)
-                                ForEach(group) { device in row(device) }
+                        // Preserve the pinned / most recent order of the first device per account.
+                        ForEach(friends.filter { groups[$0.user_id]?.first?.id == $0.id }, id:\.user_id) { first in
+                            let owner = first.user_id
+                            let group = groups[owner] ?? []
+                            let account = allGroups[owner] ?? group
+                            let expanded = expandedOwner == owner || !term.isEmpty
+                            if let preferred = desk.friendTarget(owner, group:group) {
+                                friendHeader(first, preferred:preferred, account:account,
+                                             threads:account.compactMap { threads[$0.id] }, expanded:expanded)
+                                if expanded {
+                                    ForEach(group) { device in
+                                        row(device, thread:threads[device.id], preferred:device.id == preferred.id)
+                                    }
+                                }
                             }
                         }
                     }
@@ -119,7 +136,7 @@ private struct Conversations: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button { invite = true } label: { Image(systemName:"person.badge.plus").iconButton("添加好友") }
-                    Help("会话","点设备开始聊天。好友按账号分组，消息只发给选中的设备。新设备在「我的」中审批。文件会加密归档，接收方离线时也能投递。")
+                    Help("会话","点好友进入上次使用的设备，点箭头可先展开设备。搜索时直接显示匹配项。消息只发给选中的设备。点好友旁的更多按钮可改备注或删除好友。")
                 }
             }
             .navigationDestination(isPresented: Binding(get: { desk.selectedPeer != nil },
@@ -130,43 +147,141 @@ private struct Conversations: View {
             }
             .sheet(isPresented: $invite) { Invitations(desk: desk) }
             .sheet(item: $details) { DeviceDetails(desk: desk, device: $0) }
+            .sheet(item: $managing) { DeviceDetails(desk: desk, device: $0, managingFriend: true) }
+            .onChange(of: desk.selectedPeer) { _, id in
+                guard let id, let device = desk.peers[id] else { return }
+                expandedOwner = device.user_id == desk.user.id ? nil : device.user_id
+            }
         }
     }
 
-    private func row(_ device: Device) -> some View {
-        let thread = desk.threads.first { $0.id == device.id }
+    private func friendHeader(_ first: Device, preferred: Device, account: [Device],
+                              threads: [Conversation], expanded: Bool) -> some View {
+        let owner = first.user_id
+        let count = account.count
+        let alias = account.compactMap { $0.alias?.trimmingCharacters(in:.whitespacesAndNewlines) }.first { !$0.isEmpty }
+        let name = alias ?? first.username
+        let target = desk.display(preferred)
+        let identity = name != first.username ? "\(name)，@\(first.username)" : name
+        let unread = threads.reduce(0) { $0 + max(0,$1.unread) }
+        let online = desk.online && account.contains { $0.online }
+        let status = desk.online ? (online ? "在线" : "离线") : "状态未知"
+        let pinned = threads.contains { $0.pinned }
+        let actions = large ? AnyLayout(VStackLayout(spacing:0)) : AnyLayout(HStackLayout(spacing:0))
+        return HStack(spacing:4) {
+            Button {
+                expandedOwner = owner
+                desk.select(preferred.id)
+            } label: {
+                HStack(spacing:5) {
+                    friendAvatar(unread:unread, online:online)
+                    VStack(alignment:.leading,spacing:4) {
+                        titleLine(name,pinned:pinned,unread:0)
+                        Text(verbatim:"\(count) 台设备").font(.subheadline)
+                            .foregroundStyle(style.muted).lineLimit(large ? nil : 1).truncationMode(.middle)
+                    }
+                }
+                .frame(maxWidth:.infinity,minHeight:52,alignment:.leading).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim:"好友 \(identity)，\(count) 台设备"))
+            .accessibilityValue(Text(verbatim:"\(status)，\(expanded ? "已展开" : "已收起")，\(pinned ? "有置顶会话，" : "")\(unread) 条未读"))
+            .accessibilityHint(Text(verbatim:"打开\(target)的会话"))
+            .accessibilityIdentifier("friend_\(owner)")
+            actions {
+                if term.isEmpty {
+                    Button { expandedOwner = expanded ? nil : owner } label: {
+                        Image(systemName:expanded ? "chevron.down" : "chevron.forward")
+                            .font(.system(size:15,weight:.semibold))
+                            .iconButton("\(expanded ? "收起" : "展开")\(identity)的设备")
+                    }.buttonStyle(.borderless).accessibilityIdentifier("expandFriend_\(owner)")
+                }
+                Button { managing = first } label: {
+                    Image(systemName:"ellipsis.circle").font(.system(size:20)).iconButton("管理好友 \(identity)")
+                }.buttonStyle(.borderless).accessibilityIdentifier("manageFriend_\(owner)")
+            }.foregroundStyle(style.accent)
+        }.listRowBackground(style.paper)
+    }
+
+    private func friendAvatar(unread: Int, online: Bool) -> some View {
+        ZStack(alignment:.topLeading) {
+            Image(systemName:"person.fill").font(.system(size:17,weight:.medium))
+                .foregroundStyle(style.accent).frame(width:34,height:34)
+                .background(style.selected,in:Circle()).offset(y:6)
+            Circle().fill(online ? style.good : style.muted)
+                .overlay(Circle().stroke(style.paper,lineWidth:1.5))
+                .frame(width:11,height:11).offset(x:24,y:30)
+            if unread > 0 {
+                Text(verbatim:unread > 99 ? "99+" : String(unread))
+                    .font(.system(size:11,weight:.bold)).monospacedDigit().lineLimit(1).fixedSize()
+                    .padding(.horizontal,4).frame(minWidth:18,minHeight:18)
+                    .background(Color(rgb:0xdf283b),in:Capsule()).foregroundStyle(.white)
+                    .offset(x:23)
+            }
+        }
+        .frame(width:52,height:44,alignment:.topLeading)
+        .accessibilityHidden(true)
+    }
+
+    private func titleLine(_ title:String, pinned:Bool, unread:Int, nested:Bool = false) -> some View {
+        let layout = large || (pinned && unread > 0)
+            ? AnyLayout(VStackLayout(alignment:.leading,spacing:4)) : AnyLayout(HStackLayout(spacing:5))
+        return layout {
+            Text(verbatim:title).font(.headline).foregroundStyle(style.ink)
+                .lineLimit(textSize.isAccessibilitySize ? nil : 2).truncationMode(.middle)
+                .frame(maxWidth:.infinity,alignment:.leading)
+            if pinned || unread > 0 {
+                HStack(spacing:5) {
+                    if pinned {
+                        Image(systemName:"pin.fill").font(.system(size:14)).foregroundStyle(style.accent)
+                            .accessibilityLabel("已置顶")
+                    }
+                    if unread > 0 {
+                        Text(verbatim:unread > 99 ? "99+" : String(unread)).font(.caption.bold())
+                            .padding(.horizontal,7).padding(.vertical,3)
+                            .background(nested ? Color(rgb:0xdf283b) : style.accent,in:Capsule())
+                            .foregroundStyle(nested ? Color.white : style.accentInk)
+                            .accessibilityLabel(Text("\(unread) 条未读"))
+                    }
+                }.fixedSize()
+            }
+        }
+    }
+
+    private func row(_ device: Device, thread: Conversation?, preferred: Bool = false) -> some View {
         let id = device.id
         let draft = desk.draft(id)
+        let nested = device.user_id != desk.user.id
+        let name = desk.display(device)
+        let state = device.online ? "在线" : "离线"
+        let last = thread?.latest_at ?? 0
+        let flags = [state,thread?.pinned == true ? "已置顶" : nil,
+                     (thread?.unread ?? 0) > 0 ? "\(thread?.unread ?? 0) 条未读" : nil,
+                     draft.empty ? nil : "有草稿"].compactMap { $0 }.joined(separator:"，")
         return HStack(spacing: 4) {
             Button { desk.select(id) } label: {
-                HStack(spacing: 12) {
-                    DeviceBadge(device: device)
+                HStack(spacing: 9) {
+                    if nested {
+                        Capsule().fill(preferred ? style.accent : style.line).frame(width:3,height:34)
+                            .accessibilityHidden(true)
+                    }
+                    if !large { DeviceBadge(device:device,size:nested ? 34 : 40) }
                     VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 5) {
-                            Text(verbatim: desk.display(device)).font(.headline).foregroundStyle(style.ink).lineLimit(2)
-                            if thread?.pinned == true { Image(systemName:"pin.fill").foregroundStyle(style.accent) }
-                            Spacer(minLength: 0)
-                            if let thread, thread.unread > 0 {
-                                Text("\(thread.unread)").font(.callout.bold()).padding(.horizontal, 8)
-                                    .padding(.vertical, 3).background(style.accent, in: Capsule())
-                                    .foregroundStyle(style.accentInk)
-                            }
-                        }
+                        titleLine(name,pinned:thread?.pinned == true,unread:thread?.unread ?? 0,nested:nested)
                         if !draft.empty {
                             Text(verbatim: "草稿 · \(draft.text)").lineLimit(1).foregroundStyle(style.warning)
-                        } else if style.layout == 1 || (thread?.latest_at ?? 0) > 0 {
-                            HStack {
-                                Text(device.online ? "在线" : "离线")
-                                if let thread, thread.latest_at > 0 {
-                                    Spacer()
-                                    Text(verbatim: moment(thread.latest_at))
-                                }
-                            }.font(.subheadline).foregroundStyle(style.muted)
+                        } else if large || style.layout == 1 || last > 0 {
+                            Text(verbatim:last > 0 ? state + " · " + moment(last) : state)
+                                .font(.subheadline).foregroundStyle(style.muted)
                         }
                     }
                 }
+                .padding(.leading,nested && !large ? 6 : 0)
                 .frame(maxWidth:.infinity, minHeight:52, alignment:.leading).contentShape(Rectangle())
             }.buttonStyle(.plain)
+            .accessibilityIdentifier("peer_\(id)")
+            .accessibilityLabel(Text(verbatim:"\(desk.ownerLabel(device))，\(name)，\(device.platform)"))
+            .accessibilityValue(Text(verbatim:flags))
+            .accessibilityHint(Text(preferred ? "点好友时默认打开此会话" : "打开此会话"))
             Menu {
                 Button(thread?.pinned == true ? "取消置顶" : "置顶",systemImage:"pin") {
                     desk.perform {
@@ -175,7 +290,9 @@ private struct Conversations: View {
                     }
                 }
                 Button("设备详情", systemImage:"info.circle") { details = device }
-            } label: { Image(systemName:"ellipsis").iconButton("会话操作") }
+                if nested { Button("管理好友", systemImage:"person") { managing = device } }
+            } label: { Image(systemName:"ellipsis").iconButton("\(name)的会话操作") }
+            .buttonStyle(.borderless)
         }.listRowBackground(style.panel)
     }
 }

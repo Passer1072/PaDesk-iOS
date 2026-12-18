@@ -199,6 +199,8 @@ struct Checks {
                 try testOrigins()
                 print("PASS canonical HTTPS origins + scoped sessions, identities and storage")
                 try testCrypto()
+                try await testFriends(root)
+                print("PASS account friends + stale replies + coalesced selections + device events + legacy local targets")
                 let chat = CleanupSelection.scope(.chat).confirmationText(count: 4, bytes: 1048581)
                 try expect(chat.contains("单独上传的文件保留") && chat.contains("1048581 字节") && chat.contains("4 项"))
                 let all = CleanupSelection.scope(.all).confirmationText(count: 1, bytes: 0)

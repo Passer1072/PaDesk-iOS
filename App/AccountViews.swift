@@ -5,11 +5,26 @@ struct DeviceDetails: View {
     @Environment(\.deskStyle) private var style
     let desk: Desk
     let device: Device
+    var managingFriend = false
     @State private var name = ""
     @State private var risk: Risk?
     @State private var problem: String?
     @State private var busy = false
     private var own: Bool { device.user_id == desk.user.id }
+    private var accountOnly: Bool { managingFriend && !own }
+    private var friendCount: Int { desk.friends.filter { $0.user_id == device.user_id }.count }
+    private var newName: String { name.trimmingCharacters(in:.whitespacesAndNewlines) }
+    private var tooLong: Bool { newName.unicodeScalars.count > (own ? 80 : 40) }
+    private var canSave: Bool {
+        !tooLong && (own ? !newName.isEmpty && newName != device.name : newName != (device.alias ?? ""))
+    }
+    private var guidance: String {
+        if own { return "批准新设备前请核对指纹。远程控制仅限同账号设备，每次都要在被控端同意。" }
+        let scope = device.account_friend == true
+            ? "好友、备注、置顶和上次使用的好友设备随账号同步。聊天记录和草稿按设备保留。"
+            : "当前核心按设备配对。"
+        return scope + "备注仅自己可见。文件直连需两台设备单独授权。好友无法远控或访问你的云盘。"
+    }
     private enum Risk: String, Identifiable {
         case allowFiles = "允许与此设备共享直连地址？"
         case stopFiles = "撤销此设备的直连许可？"
@@ -18,14 +33,17 @@ struct DeviceDetails: View {
         case unlink = "断开这台好友设备？"
         case remove = "解除双方所有设备的好友关系？"
         var id: String { rawValue }
-        var impact: String {
+        func impact(accountFriend: Bool, synced: Bool) -> String {
             switch self {
             case .allowFiles: return "仅在双方确认后，两台设备才能为附件直传交换局域网和公网候选地址。请先核对公钥指纹。此操作不会授予云盘或远控权限。"
             case .stopFiles: return "本机立即停止与此设备的直传。只要归档还可读，下载将继续从家庭服务器取回。对方已获知的地址无法收回。"
-            case .approve: return "这台设备将可访问账号云盘、收发消息和发起远控申请。仅在逐组核对公钥指纹后批准。"
+            case .approve: return "这台设备将可访问账号云盘、收发消息和发起同账号远控申请。"
+                + (synced ? "已添加的好友会同步到此设备。" : "") + "核对公钥指纹后再批准。"
             case .revoke: return "此设备的登录立即失效，原密钥无法再登录。已经保存的本机副本不会消失。"
-            case .unlink: return "只断开当前两台设备的联系，其他配对和归档保留。"
-            case .remove: return "两个账号之间的所有设备配对和双方私人备注将同时删除。云盘归档保留。"
+            case .unlink: return accountFriend
+                ? "这台好友设备将与本账号的全部设备断开。其他好友设备和已归档文件保留。重新配对需要新的好友码。"
+                : "只断开当前两台设备的联系，其他配对和归档保留。"
+            case .remove: return "双方账号的所有设备配对和双方私人备注将同时删除。已归档文件保留。重新添加需新的好友码。"
             }
         }
         var action: String {
@@ -34,7 +52,7 @@ struct DeviceDetails: View {
             case .stopFiles: return "撤销许可"
             case .approve: return "已核对，批准"
             case .revoke: return "永久撤销"
-            case .unlink: return "断开配对"
+            case .unlink: return "确认解绑"
             case .remove: return "删除好友"
             }
         }
@@ -42,20 +60,7 @@ struct DeviceDetails: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    HStack {
-                        DeviceBadge(device:device)
-                        VStack(alignment:.leading,spacing:4) {
-                            Text(verbatim: desk.display(device)).font(.headline)
-                            Text(verbatim:"@\(device.username)").foregroundStyle(style.muted)
-                        }
-                    }
-                    LabeledContent("平台",value:device.platform)
-                    if device.last_seen > 0 { LabeledContent("最近在线", value:moment(device.last_seen)) }
-                }.listRowBackground(style.panel)
-                Section("公钥指纹 · SHA-256") {
-                    Text(verbatim:device.fingerprint).font(.body.monospaced()).textSelection(.enabled)
-                }.listRowBackground(style.panel)
+                identity
                 if own && device.status == "pending" {
                     Section {
                         Text("请与待批准设备逐组核对指纹。批准后它可访问你的云盘。").foregroundStyle(style.warning)
@@ -63,13 +68,13 @@ struct DeviceDetails: View {
                         Button("拒绝并撤销", role:.destructive) { risk = .revoke }
                     }.listRowBackground(style.panel)
                 } else {
-                    if let peer = desk.peers[device.id], peer.active, peer.id != desk.me.id,
+                    if !accountOnly, let peer = desk.peers[device.id], peer.active, peer.id != desk.me.id,
                        peer.user_id == device.user_id, peer.public_key == device.public_key, desk.queue.direct != nil {
                         Section("附件直传") {
                             if own {
                                 Text("同账号已批准的设备可通过局域网或公网候选地址直传已归档的聊天附件。")
                             } else {
-                                LabeledContent("地址共享", value:consentLabel(peer))
+                                LabeledContent("本机与此设备", value:consentLabel(peer))
                                 if peer.requested {
                                     Button("撤销直连许可",role:.destructive) { risk = .stopFiles }
                                 } else {
@@ -82,27 +87,33 @@ struct DeviceDetails: View {
                             }
                         }.listRowBackground(style.panel)
                     }
-                    Section(own ? "设备名" : "私人备注") {
-                        TextField(own ? "设备名称" : "留空可清除备注",text:$name)
-                        Button("保存") { apply(nil) }
-                    }.listRowBackground(style.panel)
+                    if own || accountOnly {
+                        Section(own ? "设备名" : "私人备注") {
+                            TextField(own ? "设备名称" : "留空可清除备注",text:$name)
+                                .onSubmit { if canSave { apply(nil) } }
+                            if tooLong { Text(own ? "设备名最多 80 个字符" : "备注最多 40 个字符").foregroundStyle(style.warning) }
+                            Button("保存") { apply(nil) }.disabled(!canSave)
+                        }.listRowBackground(style.panel)
+                    }
                     Section {
                         if own && device.id != desk.me.id {
                             Button("撤销设备",role:.destructive) { risk = .revoke }
-                        } else if !own {
-                            Button("断开此配对",role:.destructive) { risk = .unlink }
+                        } else if accountOnly {
                             Button("删除好友",role:.destructive) { risk = .remove }
+                        } else if !own {
+                            Button("解除此设备绑定",role:.destructive) { risk = .unlink }
                         }
                     }.listRowBackground(style.panel)
                 }
                 if let problem { StatusLine(message:problem) }
             }
             .disabled(busy).page(style)
-            .navigationTitle(own ? "设备详情" : "好友设备").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(own ? "设备详情" : accountOnly ? "管理好友" : "好友设备")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) { Button("关闭") { dismiss() } }
                 ToolbarItem(placement:.topBarTrailing) {
-                    Help("设备详情","私人备注只对自己的账号可见。同一好友的多台设备可分别配对。好友关系不授予远控和云盘访问。")
+                    Help(accountOnly ? "管理好友" : "设备详情",guidance)
                 }
             }
             .onAppear { name = own ? device.name : device.alias ?? "" }
@@ -110,7 +121,37 @@ struct DeviceDetails: View {
                    presenting:risk) { item in
                 Button("取消",role:.cancel) {}
                 Button(item.action, role:item == .approve || item == .allowFiles ? nil : .destructive) { apply(item) }
-            } message: { item in Text(verbatim:item.impact) }
+            } message: { item in
+                let target = accountOnly ? "@\(device.username)" : "\(desk.display(device)) · @\(device.username)"
+                Text(verbatim:target + "\n" + item.impact(accountFriend:device.account_friend == true,synced:desk.friendSync))
+            }
+        }
+    }
+
+    @ViewBuilder private var identity: some View {
+        if accountOnly {
+            Section {
+                Label {
+                    Text(verbatim:"@\(device.username)").font(.headline)
+                        .fixedSize(horizontal:false,vertical:true)
+                } icon: { Image(systemName:"person.circle.fill").foregroundStyle(style.accent) }
+                LabeledContent("已绑定设备",value:"\(friendCount) 台")
+            }.listRowBackground(style.panel)
+        } else {
+            Section {
+                HStack {
+                    DeviceBadge(device:device)
+                    VStack(alignment:.leading,spacing:4) {
+                        Text(verbatim: desk.display(device)).font(.headline)
+                        Text(verbatim:"@\(device.username)").foregroundStyle(style.muted)
+                    }.fixedSize(horizontal:false,vertical:true)
+                }
+                LabeledContent("平台",value:device.platform)
+                if device.last_seen > 0 { LabeledContent("最近在线", value:moment(device.last_seen)) }
+            }.listRowBackground(style.panel)
+            Section("公钥指纹 · SHA-256") {
+                Text(verbatim:device.fingerprint).font(.body.monospaced()).textSelection(.enabled)
+            }.listRowBackground(style.panel)
         }
     }
 
@@ -128,7 +169,8 @@ struct DeviceDetails: View {
             defer { busy = false }
             do {
                 guard let fresh = desk.peers[device.id], fresh.user_id == device.user_id,
-                      fresh.public_key == device.public_key, fresh.status == device.status else { throw PaError.mismatch }
+                      fresh.public_key == device.public_key, fresh.status == device.status,
+                      fresh.account_friend == device.account_friend else { throw PaError.mismatch }
                 switch decision {
                 case .approve: try await desk.api.decide(device.id,.approve)
                 case .allowFiles, .stopFiles:
@@ -147,9 +189,9 @@ struct DeviceDetails: View {
                     }
                     try await desk.api.unfriend(device.user_id)
                 case nil:
-                    let value = name.trimmingCharacters(in:.whitespacesAndNewlines)
-                    if own { try await desk.api.rename(device.id,value) }
-                    else { try await desk.api.renameFriend(device.user_id,alias:value) }
+                    guard canSave else { return }
+                    if own { try await desk.api.rename(device.id,newName) }
+                    else { try await desk.api.renameFriend(device.user_id,alias:newName) }
                 }
                 try await desk.refreshDevices()
                 try await desk.refreshThreads()
@@ -162,40 +204,53 @@ struct DeviceDetails: View {
 struct Invitations: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.deskStyle) private var style
+    @Environment(\.dynamicTypeSize) private var textSize
     let desk: Desk
+    private struct Pairing {
+        let code: String
+        let synced: Bool
+    }
+    @State private var pending: Pairing?
     @State private var invite: Invite?
     @State private var code = ""
     @State private var member = false
     @State private var busy = false
     @State private var status: String?
     @State private var copied = false
+    private var cleanedCode: String { code.trimmingCharacters(in:.whitespacesAndNewlines) }
+    private var friendScope: String {
+        desk.friendSync ? "双方账号已批准的设备可互发消息和文件，之后批准的设备也会加入。"
+                        : "只配对本机与对方分享好友码的设备。"
+    }
+    private var typePicker: some View {
+        Picker("邀请类型",selection:$member) {
+            Text(desk.friendSync ? "添加好友" : "设备配对").tag(false)
+            Text("成员注册").tag(true)
+        }.onChange(of:member) { _,_ in invite = nil; copied = false }
+    }
     var body: some View {
         NavigationStack {
             Form {
-                Section("添加好友设备") {
-                    TextField("对方的设备配对码",text:$code).autocorrectionDisabled().textInputAutocapitalization(.never)
-                    Button("确认配对") { execute {
-                        try await desk.api.accept(code.trimmingCharacters(in:.whitespacesAndNewlines))
-                        try await desk.refreshDevices()
-                        try await desk.refreshThreads()
-                        dismiss()
-                    }}.disabled(code.isEmpty)
+                Section("使用好友码") {
+                    TextField("输入对方的好友码",text:$code).autocorrectionDisabled().textInputAutocapitalization(.never)
+                        .accessibilityIdentifier("friendCode")
+                    Button(desk.friendSync ? "添加好友" : "配对设备") {
+                        pending = Pairing(code:cleanedCode,synced:desk.friendSync)
+                    }.disabled(cleanedCode.isEmpty).accessibilityIdentifier("acceptInvite")
                 }.listRowBackground(style.panel)
                 Section("发出邀请") {
                     if desk.user.role == "owner" {
-                        Picker("邀请类型",selection:$member) {
-                            Text("好友配对").tag(false)
-                            Text("成员注册").tag(true)
-                        }.pickerStyle(.segmented).onChange(of:member) { _,_ in invite = nil; copied = false }
+                        if textSize >= .xxLarge { typePicker.pickerStyle(.inline) }
+                        else { typePicker.pickerStyle(.segmented) }
                     }
-                    Text(member ? "持码者可注册独立账号，使用家庭服务器的存储配额。" : "持码者可与本机互发消息和文件。")
+                    Text(verbatim:member ? "持码者可注册独立账号，使用家庭服务器的存储配额。" : friendScope)
                         .foregroundStyle(style.warning)
                     Button("生成一次性邀请码") { execute {
                         invite = try await desk.api.invite(member:member)
                         copied = false
                     }}
                     if let invite {
-                        Text(verbatim:invite.code).font(.body.monospaced())
+                        Text(verbatim:invite.code).font(.body.monospaced()).fixedSize(horizontal:false,vertical:true)
                         LabeledContent("失效时间",value:moment(invite.expires_at))
                         Button(copied ? "已复制" : "复制邀请码",systemImage:"doc.on.doc") {
                             UIPasteboard.general.setItems([["public.utf8-plain-text":invite.code]],
@@ -211,8 +266,26 @@ struct Invitations: View {
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) { Button("关闭") { dismiss() } }
                 ToolbarItem(placement:.topBarTrailing) {
-                    Help("邀请","好友码只绑定两台设备，一次有效。注册邀请码仅用于创建成员账户。请通过可信方式交给对方，不要公开分享。")
+                    Help("邀请",friendScope + "文件直连需逐台授权。好友不能远控或管理服务器。成员码用于注册。邀请码只可使用一次，请私下分享。")
                 }
+            }
+            .alert(pending?.synced == true ? "添加好友？" : "绑定这两台设备？",
+                   isPresented:Binding(get:{ pending != nil },set:{ if !$0 { pending = nil } }),
+                   presenting:pending) { choice in
+                Button("取消",role:.cancel) {}
+                Button(choice.synced ? "确认添加" : "确认配对") {
+                    execute {
+                        guard choice.synced == desk.friendSync else { throw PaError.mismatch }
+                        try await desk.api.accept(choice.code)
+                        try await desk.refreshDevices()
+                        try await desk.refreshThreads()
+                        dismiss()
+                    }
+                }
+            } message: { choice in
+                Text(choice.synced
+                    ? "双方账号已批准的设备可互发消息和文件，之后批准的设备也会加入。重新配对只恢复本次两台设备的访问。文件直连需逐台授权，不开放远控。"
+                    : "只有当前两台设备可以互发消息和文件。文件直连需单独授权，不开放远控。")
             }
         }
     }

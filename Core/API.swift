@@ -212,6 +212,9 @@ struct API: Sendable {
         try await action("/friends/\(Wire.checked(id))/alias", ["alias":alias])
     }
     func unfriend(_ id: String) async throws { try await delete("/friends/\(Wire.checked(id))") }
+    func lastDevice(_ friend: String, device: String) async throws {
+        try await action("/friends/\(Wire.checked(friend))/last-device", ["device_id": Wire.checked(device)])
+    }
     func direct(_ device: String, allow: Bool) async throws -> Bool {
         struct Result: Decodable { let allowed: Bool }
         let result: Result = try await post("/contacts/\(Wire.checked(device))/direct", ["allow":allow])

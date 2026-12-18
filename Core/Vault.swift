@@ -15,7 +15,7 @@ struct Draft: Codable, Equatable {
 /// All record names except the trust singleton are validated UUIDs. The AAD binds both account
 /// and device as well as the expected file path. Corrupt metadata is never silently replaced.
 actor LocalVault {
-    enum Area: String, CaseIterable { case trust, drafts, hidden, outbox, transfers }
+    enum Area: String, CaseIterable { case trust, drafts, hidden, outbox, transfers, friendTargets }
     nonisolated let files: ArchiveStore
     private let user, device: String
     private let key: Data

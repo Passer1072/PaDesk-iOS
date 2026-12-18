@@ -1,6 +1,68 @@
 import Foundation
 import Observation
 
+/// Only the next tap on a friend uses this preference. Conversations, drafts
+/// and pending messages keep their original device IDs throughout a refresh.
+struct FriendTargets {
+    private(set) var saved: [String:String]
+    private(set) var pending: [String:String] = [:]
+    private var confirmed: Set<String> = []
+    private var settledDuringRead: Set<String> = []
+
+    init(saved: [String:String] = [:]) { self.saved = saved }
+
+    // Desk serializes roster reads. A write completed after a read began
+    // wins over that response, including when the write failed locally.
+    mutating func beginRead() { settledDuringRead.removeAll() }
+
+    mutating func update(_ devices: [String:Device], owner: String) {
+        for (friend, id) in saved {
+            guard friend != owner, let d = devices[id], d.user_id == friend, d.active else {
+                saved[friend] = nil
+                pending[friend] = nil
+                confirmed.remove(friend)
+                continue
+            }
+            if d.account_friend != true { pending[friend] = nil; confirmed.remove(friend) }
+            if pending[friend] == nil && !settledDuringRead.contains(friend) { confirmed.remove(friend) }
+        }
+        for d in devices.values where d.active && d.user_id != owner && d.account_friend == true && d.friend_last == true {
+            guard pending[d.user_id] == nil, !settledDuringRead.contains(d.user_id) else { continue }
+            saved[d.user_id] = d.id
+            confirmed.insert(d.user_id)
+        }
+    }
+
+    mutating func remember(_ device: Device, owner: String) {
+        let friend = device.user_id
+        guard device.active, friend != owner else { return }
+        if saved[friend] != device.id { confirmed.remove(friend) }
+        saved[friend] = device.id
+        if device.account_friend == true && !confirmed.contains(friend) { pending[friend] = device.id }
+    }
+
+    mutating func finish(_ friend: String, device: String, success: Bool) {
+        guard pending[friend] == device else { return }
+        pending[friend] = nil
+        settledDuringRead.insert(friend)
+        if success { confirmed.insert(friend) }
+    }
+
+    func target(_ friend: String, group: [Device], peers: [String:Device], threads: [Conversation]) -> Device? {
+        let eligible = group.compactMap { d -> Device? in
+            guard d.active, d.user_id == friend, let current = peers[d.id], current.active,
+                  current.user_id == friend, current.public_key == d.public_key else { return nil }
+            return current
+        }
+        if let previous = eligible.first(where: { $0.id == saved[friend] }) { return previous }
+        let ids = Set(eligible.map(\.id))
+        let latest = threads.lazy.filter { ids.contains($0.id) && $0.latest_id != nil }
+            .max { $0.latest_seq < $1.latest_seq }
+        if let latest { return peers[latest.id] }
+        return eligible.first(where: \.online) ?? eligible.first
+    }
+}
+
 @MainActor @Observable
 final class Desk {
     private(set) var me: Device
@@ -11,6 +73,7 @@ final class Desk {
     let queue: TransferQueue
     private(set) var peers: [String: Device] = [:]
     private(set) var threads: [Conversation] = []
+    private var friendTargets = FriendTargets()
     private(set) var driveKey: DriveKey?
     private(set) var history: History?
     private(set) var drafts: [String: Draft] = [:]
@@ -39,6 +102,8 @@ final class Desk {
     @ObservationIgnored private var lastMailAttempt = 0
     @ObservationIgnored private var mailGeneration = 0
     @ObservationIgnored private var draftSaves: [String:Task<Void,Never>] = [:]
+    @ObservationIgnored private var targetSave: Task<Void,Never>?
+    @ObservationIgnored private var targetWrites: [String:Task<Void,Never>] = [:]
     @ObservationIgnored private var deviceRefresh: Task<Void, Error>?
     @ObservationIgnored private var refreshingDrive = false
     @ObservationIgnored private var threadGeneration = 0
@@ -64,6 +129,11 @@ final class Desk {
 
     var own: [Device] { ordered.filter { $0.user_id == user.id } }
     var friends: [Device] { ordered.filter { $0.user_id != user.id } }
+    var friendSync: Bool { peers.values.contains { $0.account_friend != nil } }
+    func friendTarget(_ friend: String, group: [Device]) -> Device? {
+        guard friend != user.id else { return nil }
+        return friendTargets.target(friend, group: group, peers: peers, threads: threads)
+    }
     var approvals: [Device] {
         peers.values.filter { $0.user_id == user.id && $0.status == "pending" }.sorted { $0.last_seen > $1.last_seen }
     }
@@ -92,6 +162,7 @@ final class Desk {
         guard !initialized else { return }
         trust = try await vault.load(LocalTrust.self, .trust, "account") ?? LocalTrust()
         try trust.pins.verify(me)
+        friendTargets = FriendTargets(saved: try await vault.load([String:String].self, .friendTargets, user.id) ?? [:])
         drafts = try await vault.list(Draft.self, .drafts)
         pending = try await vault.list(LocalText.self, .outbox).values.sorted { $0.created < $1.created }
         try await queue.restore()
@@ -164,6 +235,7 @@ final class Desk {
     }
     func shutdown() {
         stopped = true
+        for write in targetWrites.values { write.cancel() }
         pause()
         queue.shutdown()
         driveKey = nil
@@ -208,9 +280,16 @@ final class Desk {
         threads = update.conversations.filter { $0.id != me.id && Wire.validID($0.id) }
     }
     func refreshDevices() async throws {
-        if let deviceRefresh { try await deviceRefresh.value; return }
+        // A device change may arrive while the previous request is in flight.
+        // Wait for a read started after the change before consuming that event.
+        if let prior = deviceRefresh {
+            try await prior.value
+            try Task.checkCancellation()
+            if let next = deviceRefresh, next != prior { try await next.value; return }
+        }
         let task = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !stopped else { return }
+            friendTargets.beginRead()
             let list = try await api.devices()
             try Task.checkCancellation()
             guard !stopped else { return }
@@ -229,13 +308,16 @@ final class Desk {
             trust = trusted
             me = current
             peers = devices
+            let previous = friendTargets.saved
+            friendTargets.update(devices, owner: user.id)
+            if friendTargets.saved != previous { saveTargets() }
             queue.devices(devices)
             if let selectedPeer, devices[selectedPeer]?.active != true { closeHistory() }
             verifyRemote?(devices)
             await syncDrive()
         }
         deviceRefresh = task
-        defer { deviceRefresh = nil }
+        defer { if deviceRefresh == task { deviceRefresh = nil } }
         try await task.value
     }
 
@@ -346,8 +428,47 @@ final class Desk {
         if allow { direct.unblock(peer.id) }
     }
 
+    private func saveTargets() {
+        let saved = friendTargets.saved, prior = targetSave, id = user.id
+        targetSave = Task { [weak self, vault] in
+            await prior?.value
+            do { try await vault.save(saved, .friendTargets, id) }
+            catch { self?.handle(error) }
+        }
+    }
+
+    private func rememberFriend(_ target: Device) {
+        let friend = target.user_id
+        guard friend != user.id else { return }
+        let previous = friendTargets.saved[friend]
+        friendTargets.remember(target, owner: user.id)
+        if previous != target.id { saveTargets() }
+        guard friendTargets.pending[friend] != nil, targetWrites[friend] == nil else { return }
+        // One writer per friend. While it is waiting, taps only replace the
+        // pending destination. Never replay the intermediate selections.
+        targetWrites[friend] = Task { [weak self] in
+            guard let self else { return }
+            defer { targetWrites[friend] = nil }
+            while !stopped, let device = friendTargets.pending[friend],
+                  let d = peers[device], d.active, d.account_friend == true, d.user_id == friend {
+                do {
+                    try await api.lastDevice(friend, device: device)
+                    friendTargets.finish(friend, device: device, success: true)
+                } catch {
+                    guard !stopped else { return }
+                    handle(error, visible: false)
+                    if friendTargets.pending[friend] == device {
+                        friendTargets.finish(friend, device: device, success: false)
+                        alert = "上次打开的设备未能同步，已保留在本机"
+                    }
+                }
+            }
+        }
+    }
+
     func select(_ id: String) {
-        guard ready, let target = peers[id], target.active, target.id != me.id else { return }
+        guard !stopped, ready, let target = peers[id], target.active, target.id != me.id else { return }
+        rememberFriend(target)
         if selectedPeer == id, history?.peer.id == id { history?.foreground(foreground); return }
         history?.foreground(false)
         selectedPeer = id

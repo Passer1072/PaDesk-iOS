@@ -87,6 +87,8 @@ struct Device: Codable, Equatable, Identifiable {
     let capabilities: [String]
     let direct_allowed: Bool?
     var direct_requested: Bool?
+    var account_friend: Bool?
+    var friend_last: Bool?
     var requested: Bool { direct_requested ?? direct_allowed ?? false }
     var active: Bool { status == "active" }
     var fingerprint: String { (try? Crypto.fingerprint(public_key)) ?? "无效公钥" }
