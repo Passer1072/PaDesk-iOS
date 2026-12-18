@@ -9,11 +9,11 @@ on:
         default: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   ios:
-    if: github.event.repository.private == true && github.repository == 'Passer1072/PaDesk-iOS'
+    if: github.event.repository.private == true && github.repository == 'Passer1072/PaDesk-iOS' && github.ref == 'refs/heads/main'
     runs-on: macos-26
     timeout-minutes: 10
     defaults:
@@ -58,11 +58,15 @@ jobs:
           unzip -tq PaDesk-*.ipa
           shasum -a 256 PaDesk-*.ipa > SHA256SUMS
           cat SHA256SUMS
-      - name: Keep only ad hoc build and digest
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: PaDesk-iOS
-          path: out/
-          retention-days: 1
-          if-no-files-found: error
-          compression-level: 0
+      - name: Stage private draft without using Actions artifact storage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]]
+          version="$(sed -n "s/^    MARKETING_VERSION: '\\([0-9.]*\\)'/\\1/p" project.yml)"
+          [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          gh release create "v$version-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" out/PaDesk-*.ipa out/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "PaDesk iOS $version · build $GITHUB_RUN_ID" \
+            --notes "Ad hoc build for local re-signing. Device installation has not been checked."
