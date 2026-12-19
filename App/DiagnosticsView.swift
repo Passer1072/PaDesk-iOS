@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct DiagnosticsView: View {
     @Environment(\.deskStyle) private var style
@@ -18,10 +19,15 @@ struct DiagnosticsView: View {
                     Button("停止回传",role:.destructive) { mode.stop() }
                 }.listRowBackground(style.panel)
                 Section("最近事件") {
+                    if !mode.last.isEmpty {
+                        Button("复制联调记录") {
+                            UIPasteboard.general.setItems([["public.utf8-plain-text":
+                                mode.last.map { $0.line }.joined(separator:"\n")]],
+                                options:[.localOnly:true,.expirationDate:Date().addingTimeInterval(900)])
+                        }
+                    }
                     ForEach(mode.last, id:\.seq) { event in
-                        LabeledContent("#\(event.seq)  \(event.code)",
-                                       value:String(event.ms) + (event.code == "remote_fps" ? " fps" : " ms"))
-                            .font(.footnote.monospacedDigit())
+                        Text(event.line).font(.footnote.monospacedDigit()).fixedSize(horizontal:false,vertical:true)
                     }
                 }.listRowBackground(style.panel)
             } else {

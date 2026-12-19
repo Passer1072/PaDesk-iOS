@@ -55,6 +55,10 @@ final class Viewer: Identifiable {
     @ObservationIgnored private var negotiation: Task<Void, Never>?
     @ObservationIgnored private var reader: Task<Void, Never>?
     @ObservationIgnored private var sessionGuard: Task<Void, Never>?
+    @ObservationIgnored private var replies: Task<Void, Never>?
+    @ObservationIgnored private var approvalSequence = 0
+    @ObservationIgnored private var preparedLease: Task<RemoteTURN, Error>?
+    @ObservationIgnored private var leaseRequestedAt = 0
     @ObservationIgnored private var trickle: Task<Void, Never>?
     @ObservationIgnored private var track: RTCVideoTrack?
     @ObservationIgnored private var lastVideo = 0
@@ -64,6 +68,7 @@ final class Viewer: Identifiable {
     @ObservationIgnored private var homeRequested = false
     @ObservationIgnored private var homeFailure = ""
     @ObservationIgnored private var turnUntil = 0
+    @ObservationIgnored private var gatheringRelay = false
     @ObservationIgnored private var turnExpiresAt = 0
     @ObservationIgnored private let began = monotonicMS()
     @ObservationIgnored private var interruption = 0
@@ -85,6 +90,7 @@ final class Viewer: Identifiable {
     @ObservationIgnored private var lastReceived = 0
     @ObservationIgnored private var heartbeat = RemoteHeartbeat()
     @ObservationIgnored private var traced: Set<String> = []
+    @ObservationIgnored private var diagnostics: (@MainActor (String,Int) -> Void)?
     @ObservationIgnored private var nextRTTTrace = 0
     @ObservationIgnored private var openedAt = 0
     @ObservationIgnored private var sampleStart = 0
@@ -115,7 +121,7 @@ final class Viewer: Identifiable {
     }
 
     private func trace(_ step: String, ms: Int? = nil) {
-        RemoteTrace.sink?(step,max(0,ms ?? (monotonicMS() - began)))
+        diagnostics?(step,max(0,ms ?? (monotonicMS() - began)))
     }
 
     private func traceOnce(_ step: String) {
@@ -124,13 +130,15 @@ final class Viewer: Identifiable {
 
     func start() {
         guard timer == nil, stage == .requesting else { return }
+        diagnostics = desk.diagnostics.viewerTrace(peer:peer.id,sid:handshake.sid)
         trace("remote_start")
         negotiation = Task { [weak self] in
             guard let self else { return }
             do {
                 try await send(handshake.request(diagnosticSeconds: desk.diagnostics.remaining(for: peer.id)))
+                if stage != .ended { trace("remote_request_sent") }
             } catch {
-                if !Task.isCancelled { stop(friendly(error), notify: false) }
+                if !Task.isCancelled && stage == .requesting { stop(friendly(error), notify: false) }
             }
         }
         timer = Task { [weak self] in
@@ -140,19 +148,27 @@ final class Viewer: Identifiable {
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             }
         }
-        let verification = desk.api.remoteAuthorization()
+        // Bind network measurements to this viewer and the original diagnostic
+        // opt-in. Restarting diagnostics must never attach to an old request.
+        let measurements: RemoteAuthorization.MetricsSink?
+        if let until = desk.diagnostics.until, desk.diagnostics.remaining(for:peer.id) > 0 {
+            measurements = { [weak self] timing in
+                guard let self, self.stage != .ended, self.desk.diagnostics.until == until,
+                      self.desk.diagnostics.remaining(for:self.peer.id) > 0 else { return }
+                let first = self.traced.insert("authMetrics").inserted
+                for (event, ms) in timing.events(first:first) { self.trace(event, ms:ms) }
+            }
+        } else { measurements = nil }
+        let verification = desk.api.remoteCheckSession(authorizationMetrics:measurements)
         sessionGuard = Task { [weak self] in
-            var failures = 0
+            var schedule = RemoteAuthorization()
             var nextSample = 0
             while !Task.isCancelled {
-                // A successful check leaves five seconds until the next one
-                // and eight seconds for a short request and bounded retries.
-                let wait = failures == 0 ? 5_000 : (failures == 1 ? 400 : 950)
-                do { try await Task.sleep(for: .milliseconds(wait)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(schedule.waitMS)) } catch { return }
                 guard let self, stage != .ended else { return }
                 let started = monotonicMS()
                 guard authorizationFresh(started) else { return }
-                if failures > 0 { trace("remote_auth_retry") }
+                if schedule.failures > 0 { trace("remote_auth_retry") }
                 else if started >= nextSample { trace("remote_auth_start") }
                 do {
                     let account = try await verification.me()
@@ -160,44 +176,38 @@ final class Viewer: Identifiable {
                     try account.validate(name: desk.user.username, identity: desk.identity, prior: desk.me)
                     guard account.device.active else { throw PaError.mismatch }
                     let now = monotonicMS()
+                    // An in-flight reply after expiry cannot renew authorization,
+                    // even if it reaches the main actor before the next tick.
                     guard authorizationFresh(now) else { return }
-                    if failures > 0 || started >= nextSample || now - started >= 2_000 {
+                    if schedule.failures > 0 || started >= nextSample || now - started >= 2_000 {
                         trace("remote_auth_ms", ms:now - started)
                         nextSample = now + 30_000
                     }
-                    failures = 0
+                    schedule = RemoteAuthorization()
                     lastVerified = now
                     if interruption == 0 { recovering = false }
                 } catch {
                     if Task.isCancelled || stage == .ended { return }
-                    if authorizationFailure(error) {
-                        trace("remote_auth_invalid")
-                        stop("设备授权已失效")
+                    let failure = RemoteAuthorization.Failure(error)
+                    trace(failure.rawValue)
+                    guard schedule.retry(failure) else {
+                        stop(failure == .tls ? "无法验证 PaCore 安全连接" : "设备授权已失效")
                         return
                     }
-                    trace(error is URLError ? "remote_auth_network" : "remote_auth_http")
+                    guard authorizationFresh(monotonicMS()) else { return }
                     signalInterrupted()
-                    failures += 1
-                    // The independent 13 s watchdog stays active, including
-                    // when repeated immediate HTTP failures exhaust retries.
-                    if failures >= 3 { return }
                 }
             }
         }
     }
 
     private func authorizationFresh(_ now: Int) -> Bool {
-        guard now - lastVerified <= 13_000 else {
+        guard RemoteAuthorization.isFresh(since:lastVerified, at:now) else {
             trace("remote_auth_timeout")
             stop("无法继续验证设备授权，请检查网络后重试。")
             return false
         }
         return true
-    }
-
-    private func authorizationFailure(_ error: Error) -> Bool {
-        if let issue = error as? PaError { return issue.permanent }
-        return !(error is URLError)
     }
 
     func signalInterrupted() {
@@ -216,7 +226,47 @@ final class Viewer: Identifiable {
         try await desk.api.sendSignal(id: signal.id, peer: peer.id, encrypted: encrypted)
     }
 
-    func receive(_ event: Event) async {
+    // A slow roster/history refresh must not consume the ICE window.
+    // PaCore serves a durable snapshot. Both readers use the same verified
+    // handshake on the main actor, so a duplicate cannot apply twice.
+    private func watchReplies() {
+        guard approvalSequence > 0 else { return }
+        replies?.cancel()
+        var feed = RemoteReplies(cursor:approvalSequence,host:peer.id,viewer:desk.me.id)
+        let api = desk.api.remoteCheckSession()
+        replies = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let page = try await api.events(after:feed.cursor,waitMS:1_500)
+                    guard !Task.isCancelled, let self, stage == .connecting, !viaHome else { return }
+                    var next = feed
+                    let incoming = try next.take(page)
+                    if page.events.contains(where: { $0.type == "device" }) {
+                        try await desk.refreshDevices()
+                        guard !Task.isCancelled, stage == .connecting else { return }
+                    }
+                    check(desk.peers)
+                    for event in incoming {
+                        guard !Task.isCancelled, stage == .connecting else { return }
+                        await receive(event,priority:true)
+                    }
+                    feed = next
+                } catch {
+                    guard !Task.isCancelled, let self, stage == .connecting else { return }
+                    if case PaError.api(let status, _) = error, [401,403].contains(status) {
+                        trace("remote_auth_invalid")
+                        stop("设备授权已失效")
+                        return
+                    }
+                    traceOnce("remote_fast_retry")
+                    if (error as? PaError)?.permanent == true { return }
+                    do { try await Task.sleep(for:.milliseconds(650)) } catch { return }
+                }
+            }
+        }
+    }
+
+    func receive(_ event: Event, priority: Bool = false) async {
         guard stage != .ended, event.peer == peer.id, event.type == "signal" else { return }
         do {
             let envelope: SessionSignal
@@ -225,6 +275,7 @@ final class Viewer: Identifiable {
             guard let signal = try handshake.receive(envelope, event: event, identity: desk.identity) else { return }
             switch signal.t {
             case "accept":
+                approvalSequence = event.seq
                 trace("remote_accept")
                 granted = handshake.granted
                 stage = .connecting
@@ -241,10 +292,14 @@ final class Viewer: Identifiable {
                         try Task.checkCancellation()
                         guard stage == .connecting, line === link else { return }
                         trace("remote_offer")
-                        try await send(handshake.offer(sdp))
+                        let offer = try handshake.offer(sdp)
+                        watchReplies()
+                        try await send(offer)
+                        guard line === link, stage == .connecting else { return }
+                        trace("remote_offer_sent")
                         if handshake.trickle && line === link && stage == .connecting { startTrickle(link) }
                     } catch {
-                        if !Task.isCancelled && stage == .connecting && !viaHome && !viaTURN {
+                        if !Task.isCancelled && stage == .connecting && !viaHome && !viaTURN && handshake.state != .answered {
                             if let issue = error as? PaError, issue == .disconnected || issue == .timedOut {
                                 tryHome()
                             } else { stop(friendly(error)) }
@@ -255,6 +310,10 @@ final class Viewer: Identifiable {
                 guard (signal.t == "turn-answer") == viaTURN, let sdp = signal.sdp, let link = line
                 else { throw PaError.mismatch }
                 trace(viaTURN ? "remote_turn_answer" : "remote_answer")
+                if priority { trace("remote_fast_answer") }
+                // The host can reply before the POST completes. Do not gate
+                // trickle on a delayed acknowledgement or start it twice.
+                if !viaTURN && handshake.trickle { startTrickle(link) }
                 if homeTime > 0 {
                     let now = monotonicMS()
                     // Preserve a short connectivity check even when the
@@ -288,6 +347,9 @@ final class Viewer: Identifiable {
                 }
             case "ice":
                 if let values = signal.candidates, let complete = signal.complete {
+                    if priority { traceOnce("remote_fast_ice") }
+                    traceOnce("remote_ice_rx")
+                    if complete { traceOnce("remote_ice_rx_end") }
                     try line?.receiveICE(ICEBatch(values:values,complete:complete))
                 }
             case "reject": stop("主机已拒绝", notify: false)
@@ -299,6 +361,9 @@ final class Viewer: Identifiable {
 
     private func tryHome() {
         guard !viaHome && !viaTURN && stage == .connecting else { return }
+        if handshake.state == .offered { trace("remote_no_answer") }
+        replies?.cancel()
+        replies = nil
         trace("remote_direct_fail")
         directFailure = line?.failureHint ?? "双方未建立直连"
         guard handshake.homeGrant != nil else {
@@ -331,6 +396,7 @@ final class Viewer: Identifiable {
                 homeFailure = "家中 PaCore 网桥未响应。"
                 let status = try await support
                 try Task.checkCancellation()
+                trace("remote_home_health")
                 guard status.remote_home == 1 else {
                     tryTURN("家中的 PaCore 尚未升级交互通道。")
                     return
@@ -373,6 +439,25 @@ final class Viewer: Identifiable {
         }
     }
 
+    // The host registers a single-use permit after the encrypted home
+    // handoff. Overlap only credential retrieval with a stalled home ICE
+    // attempt. No relay traffic or new PeerConnection until home fails.
+    private func prepareLease() {
+        guard preparedLease == nil, stage == .connecting, homeRequested,
+              handshake.state == .viaHome, handshake.turnGrant != nil else { return }
+        leaseRequestedAt = monotonicMS()
+        trace("remote_turn_prepare")
+        let approved = handshake, api = desk.api
+        let start = leaseRequestedAt
+        preparedLease = Task { [weak self] in
+            try Task.checkCancellation()
+            let lease = try await approved.relayCredentials(api)
+            try Task.checkCancellation()
+            self?.trace("remote_turn_lease_ms",ms:monotonicMS() - start)
+            return lease
+        }
+    }
+
     private func tryTURN(_ failure: String) {
         guard stage == .connecting, viaHome, !viaTURN else { return }
         trace("remote_home_fail")
@@ -389,34 +474,48 @@ final class Viewer: Identifiable {
         heartbeat = RemoteHeartbeat()
         // Host registration can itself be late. Do not spend ICE's time
         // allowance waiting for PaCore to return a short-lived credential.
-        deadline = monotonicMS() + 12_000
+        prepareLease()
+        guard let request = preparedLease else { stop(failure); return }
+        deadline = leaseRequestedAt + 12_000
         connectingHint = "正在申请 TURN 中转"
         negotiation = Task { [weak self] in
             guard let self else { return }
             do {
-                let requestedAt = monotonicMS()
-                let lease = try await handshake.relayCredentials(desk.api)
+                let lease = try await request.value
                 try Task.checkCancellation()
                 guard stage == .connecting, viaTURN else { return }
+                preparedLease = nil
                 turnSeconds = try lease.lifetime()
                 trace("remote_turn_lease")
-                turnUntil = requestedAt + turnSeconds * 1000
+                if lease.urls.contains(where:{ $0.hasPrefix("turn:") }) { trace("remote_turn_config_udp") }
+                if lease.urls.contains(where:{ $0.hasPrefix("turns:") }) { trace("remote_turn_config_tls") }
+                turnUntil = leaseRequestedAt + turnSeconds * 1000
                 turnExpiresAt = lease.expires_at - 5
                 guard monotonicMS() < turnUntil else { turnExpired(); return }
                 deadline = min(turnUntil, monotonicMS() + 18_000)
                 connectingHint = "正在连接 Cloudflare TURN"
-                let link = try RTCLine(remote:true,turn:lease,trace:{ [weak self] in self?.trace($0) })
+                var measure: (@MainActor @Sendable (String,Int) -> Void)?
+                if diagnostics != nil && desk.diagnostics.remaining(for:peer.id) > 0 {
+                    measure = { [weak self] code,value in self?.trace(code,ms:value) }
+                }
+                let link = try RTCLine(remote:true,turn:lease,trace:{ [weak self] in self?.trace($0) },
+                                       measurement:measure)
                 line = link
+                gatheringRelay = true
                 let sdp = try await link.offer()
+                gatheringRelay = false
                 try Task.checkCancellation()
                 guard line === link, stage == .connecting else { return }
                 guard monotonicMS() < turnUntil, Wire.now < turnExpiresAt else { turnExpired(); return }
                 let offer = try handshake.selectTURN(sdp)
                 trace("remote_turn_offer")
                 deadline = monotonicMS() + 25_000
+                watchReplies()
                 try await send(offer)
+                if stage == .connecting && line === link { trace("remote_turn_sent") }
             } catch {
-                guard !Task.isCancelled, stage == .connecting else { return }
+                guard !Task.isCancelled, stage == .connecting, handshake.state != .answered else { return }
+                gatheringRelay = false
                 if turnUntil == 0 {
                     trace("remote_turn_no_lease")
                     let explanation: String
@@ -425,10 +524,18 @@ final class Viewer: Identifiable {
                         trace("remote_turn_disabled")
                         stop(failure + " PaCore 暂未提供 TURN 中转。")
                         return
-                    case .api(401, _), .api(403, _): explanation = "未获得本次中转授权，请重新发起远控。"
-                    case .api(429, _): explanation = "中转请求过于频繁，请稍后重试。"
-                    case .mismatch: explanation = "TURN 凭据未通过校验，请检查设备时间。"
-                    default: explanation = "暂时无法获取 TURN 凭据，请稍后重试。"
+                    case .api(401, _), .api(403, _):
+                        trace("remote_turn_lease_denied")
+                        explanation = "未获得本次中转授权，请重新发起远控。"
+                    case .api(429, _):
+                        trace("remote_turn_lease_rate")
+                        explanation = "中转请求过于频繁，请稍后重试。"
+                    case .mismatch:
+                        trace("remote_turn_lease_invalid")
+                        explanation = "TURN 凭据未通过校验，请检查设备时间。"
+                    default:
+                        if error is URLError { trace("remote_turn_lease_network") }
+                        explanation = "暂时无法获取 TURN 凭据，请稍后重试。"
                     }
                     trace("remote_turn_fail")
                     stop(failure + " " + explanation)
@@ -469,6 +576,10 @@ final class Viewer: Identifiable {
     }
 
     private func opened() {
+        replies?.cancel()
+        replies = nil
+        preparedLease?.cancel()
+        preparedLease = nil
         stage = .active
         trace("remote_active")
         openedAt = monotonicMS()
@@ -539,11 +650,15 @@ final class Viewer: Identifiable {
     }
 
     private func startTrickle(_ link: RTCLine) {
+        guard trickle == nil else { return }
         trickle = Task { [weak self] in
             do {
                 try await link.sendCandidates { [weak self] candidates in
                     guard let self else { return }
                     try await self.send(self.handshake.ice(candidates))
+                    guard !Task.isCancelled, self.line === link else { return }
+                    self.traceOnce("remote_ice_sent")
+                    if candidates.complete { self.traceOnce("remote_ice_tx_end") }
                 }
             } catch {
                 if !Task.isCancelled, let self, self.line === link && self.stage == .connecting {
@@ -758,11 +873,16 @@ final class Viewer: Identifiable {
             }
         } else if stage != .ended {
             if stage == .connecting && homeTime > 0 && now >= homeTime { tryHome(); return }
+            if viaHome, deadline > now, deadline - now <= 5_000, homePackets == nil {
+                prepareLease()
+            }
             seconds = max(0, (deadline - now + 999) / 1000)
             if now >= deadline {
                 if stage == .requesting { stop("等待授权超时") }
                 else if viaHome { tryTURN(homeFailure) }
                 else if viaTURN {
+                    if turnUntil == 0 { trace("remote_turn_wait_permit") }
+                    if handshake.state == .turnOffered { trace("remote_turn_no_answer") }
                     trace("remote_turn_timeout")
                     trace("remote_turn_fail")
                     stop(homeFailure + " TURN 中转连接超时。")
@@ -831,12 +951,17 @@ final class Viewer: Identifiable {
     func stop(_ reason: String, notify: Bool = true) {
         guard stage != .ended else { return }
         stage = .ended
+        if gatheringRelay { trace("remote_turn_gather_cut") }
         trace("remote_end")
+        diagnostics = nil
         self.reason = reason
         timer?.cancel()
         reader?.cancel()
         negotiation?.cancel()
         sessionGuard?.cancel()
+        replies?.cancel()
+        preparedLease?.cancel()
+        preparedLease = nil
         trickle?.cancel()
         if let line, line.isOpen, viaHome {
             if notify, let packet = try? homePackets?.send(Data(#"{"t":"end"}"#.utf8),motion:false) {

@@ -6,6 +6,12 @@ import Observation
 struct DiagnosticEvent: Codable, Equatable {
     let code: String
     let ms, seq: Int
+    let run: String?
+    var line: String {
+        let prefix = run.map { "[\($0)] " } ?? ""
+        let unit = code == "remote_fps" ? " fps" : (code.hasSuffix("_code") ? "" : " ms")
+        return "\(prefix)iOS #\(seq)  \(code)  ·  \(ms)\(unit)"
+    }
 
     static let allowed: Set<String> = [
         "debug_start", "debug_stop", "probe_api_ok", "probe_api_fail",
@@ -31,11 +37,48 @@ struct DiagnosticEvent: Codable, Equatable {
         "remote_turn_invalid", "remote_home_early", "remote_home_gather_limit",
         "remote_ice_connected", "remote_ice_failed", "remote_ice_rejected",
         "remote_channel_closed", "remote_queue_overflow",
+        "remote_auth_request_timeout", "remote_auth_dns", "remote_auth_offline",
+        "remote_auth_lost", "remote_auth_tls", "remote_auth_connect",
+        "remote_auth_rate", "remote_auth_server",
+        "remote_fast_answer", "remote_fast_ice", "remote_fast_retry",
+        "remote_offer_sent", "remote_no_answer", "remote_ice_sent",
+        "remote_ice_rx", "remote_ice_rx_end", "remote_ice_tx_end",
+        "remote_turn_prepare", "remote_turn_gather", "remote_turn_slow",
+        "remote_turn_candidate", "remote_turn_udp", "remote_turn_tls",
+        "remote_turn_udp_unreachable", "remote_turn_tls_unreachable",
+        "remote_auth_dns_ms", "remote_auth_connect_ms", "remote_auth_tls_ms",
+        "remote_auth_ttfb_ms", "remote_auth_new_total_ms", "remote_auth_reuse_total_ms",
+        "remote_auth_total_ms", "remote_auth_wait_dns", "remote_auth_wait_connect",
+        "remote_auth_wait_tls", "remote_auth_wait_send", "remote_auth_wait_ttfb",
+        "remote_auth_wait_body", "remote_auth_wait_unknown", "remote_turn_udp3478_code",
+        "remote_turn_udp443_code", "remote_turn_tls5349_code", "remote_turn_tls443_code",
+        "remote_turn_unknown_code", "remote_turn_udp3478_ok", "remote_turn_udp443_ok",
+        "remote_turn_tls5349_ok", "remote_turn_tls443_ok", "remote_turn_lease_ms",
+        "remote_turn_config_udp", "remote_turn_config_tls", "remote_home_health",
+        "remote_home_answer", "remote_home_ice_reply", "remote_turn_sdp_invalid",
+        "remote_turn_ice_done", "remote_turn_gather_cut", "remote_turn_pick_udp",
+        "remote_turn_pick_tls", "remote_turn_pick_tcp", "remote_turn_pair",
+        "remote_turn_checks_out", "remote_turn_checks_in", "remote_turn_reply_in",
+        "remote_turn_reply_out", "remote_turn_dtls", "remote_turn_dtls_failed",
+        "remote_turn_control_open", "remote_turn_pointer_open", "remote_turn_screen_open",
+        "remote_turn_checking", "remote_turn_applied", "remote_direct_applied",
+        "remote_home_applied", "remote_direct_checking", "remote_home_checking",
+        "remote_request_sent", "remote_turn_lease_denied", "remote_turn_lease_rate",
+        "remote_turn_lease_network", "remote_turn_lease_invalid", "remote_turn_wait_permit",
+        "remote_turn_gather_ms", "remote_turn_addr_v4", "remote_turn_addr_v6",
+        "remote_turn_rejected", "remote_turn_capacity", "remote_turn_error",
+        "remote_stun_failed", "remote_turn_sent", "remote_turn_no_answer",
         "remote_end", "archive_start", "archive_connected", "archive_timeout",
         "archive_disconnected", "archive_https", "archive_done", "archive_retry",
         "archive_error",
     ]
-    init?(_ code: String, _ elapsed: Int, _ sequence: Int) {
+    init?(_ code: String, _ elapsed: Int, _ sequence: Int, run: String? = nil) {
+        if let run {
+            guard run.utf8.count == 8, run.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+            else { return nil }
+        }
+        guard !code.hasSuffix("_code") || (0...999).contains(elapsed) else { return nil }
+        self.run = run
         guard Self.allowed.contains(code), (1...100000).contains(sequence) else { return nil }
         self.code = code
         ms = max(0,min(elapsed,900000))
@@ -151,14 +194,24 @@ final class DiagnosticMode {
         }
     }
 
-    private func record(_ code: String,_ ms: Int) {
+    func viewerTrace(peer: String, sid: String) -> (@MainActor (String,Int) -> Void)? {
+        guard remaining(for:peer) > 0 else { return nil }
+        let run = String(Crypto.digest(Data(sid.utf8)).prefix(8)).lowercased()
+        let session = generation
+        return { [weak self] code, elapsed in
+            guard let self, generation == session, destination?.id == peer else { return }
+            record(code,elapsed,run:run)
+        }
+    }
+
+    private func record(_ code: String,_ ms: Int,run: String? = nil) {
         guard destination != nil, ContinuousClock.now < expires,
-              let event = DiagnosticEvent(code,ms,seq+1) else { return }
+              let event = DiagnosticEvent(code,ms,seq+1,run:run) else { return }
         seq += 1
-        if pending.count == 96 { pending.removeFirst(); failed = true }
+        if pending.count == 240 { pending.removeFirst(); failed = true }
         pending.append(event)
         last.insert(event, at:0)
-        if last.count > 120 { last.removeLast() }
+        if last.count > 240 { last.removeLast() }
     }
 
     func stop() {

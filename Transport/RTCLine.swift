@@ -46,6 +46,7 @@ final class RTCLine: NSObject, @unchecked Sendable {
     private let desktop: Bool
     private let relayOnly: Bool
     private let trace: (@MainActor @Sendable (String) -> Void)?
+    private let measurement: (@MainActor @Sendable (String, Int) -> Void)?
     private var reported = Set<String>()
     private var interrupted = false
     private var failedCandidates = 0
@@ -63,18 +64,22 @@ final class RTCLine: NSObject, @unchecked Sendable {
     }
 
     init(remote: Bool, h264: Bool = false, home: Bool = false, turn: RemoteTURN? = nil,
-         trace: (@MainActor @Sendable (String) -> Void)? = nil) throws {
+         trace: (@MainActor @Sendable (String) -> Void)? = nil,
+         measurement: (@MainActor @Sendable (String, Int) -> Void)? = nil) throws {
         guard !home || (!h264 && !remote), turn == nil || (remote && !h264) else { throw PaError.mismatch }
         desktop = remote || home
         relayOnly = turn != nil
         self.trace = trace
+        self.measurement = measurement
         let config = RTCConfiguration()
         if let turn {
             _ = try turn.lifetime()
             config.iceTransportPolicy = .relay
             config.iceServers = [RTCIceServer(urlStrings:turn.urls,username:turn.username,credential:turn.credential)]
         } else {
-            config.iceServers = [RTCIceServer(urlStrings: ["stun:stun.cloudflare.com:3478"])]
+            let servers = (remote || home) ? ["stun:stun.cloudflare.com:3478","stun:stun.cloudflare.com:443"] :
+                ["stun:stun.cloudflare.com:3478"]
+            config.iceServers = [RTCIceServer(urlStrings:servers)]
         }
         config.sdpSemantics = .unifiedPlan
         config.bundlePolicy = .maxBundle
@@ -127,6 +132,10 @@ final class RTCLine: NSObject, @unchecked Sendable {
     private func report(_ code: String) {
         guard let trace, gate.withLock({ !disposed && reported.insert(code).inserted }) else { return }
         Task { @MainActor in trace(code) }
+    }
+    private func measure(_ code: String, _ value: Int) {
+        guard let measurement, gate.withLock({ !disposed && reported.insert(code).inserted }) else { return }
+        Task { @MainActor in measurement(code,value) }
     }
     private func fail() {
         gate.lock()
@@ -191,6 +200,7 @@ final class RTCLine: NSObject, @unchecked Sendable {
     // TURN port must not delay an already valid allocation by 15 seconds.
     private func relayOffer() async throws -> String {
         var timing = ICEOfferTiming()
+        report("remote_turn_gather")
         while true {
             try Task.checkCancellation()
             guard !isStopped else { throw PaError.disconnected }
@@ -198,7 +208,11 @@ final class RTCLine: NSObject, @unchecked Sendable {
             let elapsed = timing.elapsedMS
             let sdp = connection.localDescription?.sdp ?? ""
             let usable = sdp.contains(" typ relay") && (try? RemoteTURN.validateSDP(sdp,viewer:true)) != nil
-            if usable { report("remote_turn_relay") }
+            if !usable && elapsed >= 5_000 { report("remote_turn_slow") }
+            if usable {
+                report("remote_turn_relay")
+                measure("remote_turn_gather_ms",elapsed)
+            } else if sdp.contains("a=candidate:") { report("remote_turn_sdp_invalid") }
             let settled = timing.ready(elapsed:elapsed,usable:usable)
             if complete || elapsed >= 15_000 || settled {
                 guard usable else {
@@ -221,6 +235,7 @@ final class RTCLine: NSObject, @unchecked Sendable {
         guard channels.count == 1, channels[.home] != nil || channels[.archive] != nil else { throw PaError.mismatch }
         let sdp = try await offer(trickle: true)
         try await BridgeICE.connect(api,sdp:sdp,open:{ [self] answer in
+            if desktop { report("remote_home_answer") }
             try await connect(answer)
         },gather:{ [self] in
             // The bridge accepts just one continuation. Allow STUN to produce a
@@ -245,7 +260,10 @@ final class RTCLine: NSObject, @unchecked Sendable {
             guard !isStopped, !isOpen else { return nil }
             guard let full = connection.localDescription?.sdp else { throw PaError.mismatch }
             return full
-        },accept:{ [self] batch in try receiveICE(batch) },progress:progress)
+        },accept:{ [self] batch in
+            if desktop { report("remote_home_ice_reply") }
+            try receiveICE(batch)
+        },progress:progress)
     }
 
     func connect(_ answer: String) async throws {
@@ -265,14 +283,33 @@ final class RTCLine: NSObject, @unchecked Sendable {
                 if error == nil { continuation.resume() } else { continuation.resume(throwing: PaError.disconnected) }
             }
         }
+        if desktop {
+            report(relayOnly ? "remote_turn_applied" : (channels[.home] != nil ? "remote_home_applied" : "remote_direct_applied"))
+        }
         applyQueuedICE()
+        var nextProbe = ContinuousClock.now
         let deadline = ContinuousClock.now.advanced(by: .seconds(20))
         while !isOpen {
             guard !isStopped else { throw PaError.disconnected }
             guard ContinuousClock.now < deadline else { throw PaError.timedOut }
+            if relayOnly, measurement != nil, ContinuousClock.now >= nextProbe {
+                nextProbe = ContinuousClock.now.advanced(by:.seconds(1))
+                reportTurnPath()
+            }
             try await Task.sleep(for: .milliseconds(40))
         }
         try Task.checkCancellation()
+        if relayOnly && measurement != nil { reportTurnPath() }
+    }
+
+    private func reportTurnPath() {
+        PaReadTurnPath(connection) { [weak self] flags in
+            let codes = ["remote_turn_checks_out","remote_turn_checks_in","remote_turn_reply_in",
+                         "remote_turn_reply_out","remote_turn_pair","remote_turn_dtls",
+                         "remote_turn_dtls_failed","remote_turn_pick_udp","remote_turn_pick_tls",
+                         "remote_turn_pick_tcp"]
+            for (bit,code) in codes.enumerated() where (Int(flags) & (1 << bit)) != 0 { self?.report(code) }
+        }
     }
 
     private func batch() -> ICEBatch? {
@@ -365,6 +402,9 @@ extension RTCLine: RTCPeerConnectionDelegate, RTCDataChannelDelegate {
     func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
     func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) {}
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
+        if newState == .checking && desktop {
+            report(relayOnly ? "remote_turn_checking" : (channels[.home] != nil ? "remote_home_checking" : "remote_direct_checking"))
+        }
         if newState == .disconnected && desktop {
             gate.withLock { interrupted = true }
             report("remote_ice_lost")
@@ -378,12 +418,28 @@ extension RTCLine: RTCPeerConnectionDelegate, RTCDataChannelDelegate {
     }
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {
         if newState == .complete {
+            if relayOnly { report("remote_turn_ice_done") }
             gate.lock()
             gatheringComplete = true
             gate.unlock()
         }
     }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didFailToGatherIceCandidate event: RTCIceCandidateErrorEvent) {
+        if relayOnly {
+            measure("remote_turn_" + RemoteICEReport.endpoint(event.url) + "_code",Int(event.errorCode))
+        }
+        report(RemoteICEReport.failure(url:event.url,code:Int(event.errorCode),relay:relayOnly))
+    }
     func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
+        if relayOnly {
+            report("remote_turn_candidate")
+            if let server = candidate.serverUrl {
+                let name = RemoteICEReport.endpoint(server)
+                if name != "unknown" { report("remote_turn_" + name + "_ok") }
+                if server.hasPrefix("turns:") { report("remote_turn_tls") }
+                else if server.hasPrefix("turn:") { report("remote_turn_udp") }
+            }
+        }
         let info = ICE(candidate:candidate.sdp, sdpMid:candidate.sdpMid,
                        sdpMLineIndex:Int(candidate.sdpMLineIndex))
         do { try info.validate() } catch { return }
@@ -400,12 +456,23 @@ extension RTCLine: RTCPeerConnectionDelegate, RTCDataChannelDelegate {
             gatheredCount += 1
         }
         gate.unlock()
+        if relayOnly && fields.count >= 8 && fields[7] == "relay" {
+            report(fields[4].contains(":") ? "remote_turn_addr_v6" : "remote_turn_addr_v4")
+        }
         if hasPublic { report("remote_ice_srflx") }
         if hasIPv6 { report("remote_ice_v6") }
     }
     func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
     func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) { fail() }
     func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
+        if relayOnly && dataChannel.readyState == .open {
+            switch Channel(rawValue:dataChannel.label) {
+            case .control: report("remote_turn_control_open")
+            case .pointer: report("remote_turn_pointer_open")
+            case .screen: report("remote_turn_screen_open")
+            default: break
+            }
+        }
         if dataChannel.readyState == .closing || dataChannel.readyState == .closed {
             report("remote_channel_closed")
             fail()

@@ -77,6 +77,8 @@ private func testBridgeContinuation() async throws {
 }
 
 func testRemoteFallbacks() async throws {
+    try testRemoteAuthorization()
+    try testRemoteReplies()
     try testRemoteHeartbeat()
     var timing = ICEOfferTiming()
     try expect(!timing.ready(elapsed:0, usable:false))

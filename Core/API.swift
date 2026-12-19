@@ -60,22 +60,78 @@ struct PaCoreOrigin: Equatable, Sendable {
     }
 }
 
+/// Per-request delegate for the opted-in authorization probe only. It does
+/// not retain the session or the viewer, or store URLSessionTaskMetrics.
+private final class AuthTaskProbe: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var timing: RemoteAuthorization.Timing?
+    private let started = ProcessInfo.processInfo.systemUptime
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    #if canImport(Darwin)
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didFinishCollecting metrics: URLSessionTaskMetrics) {
+        let interval = metrics.taskInterval
+        func ms(_ date: Date?) -> Int? {
+            guard let date, date >= interval.start, date <= interval.end else { return nil }
+            return Int((date.timeIntervalSince(interval.start) * 1000).rounded())
+        }
+        guard interval.duration >= 0, interval.duration <= 900 else { return }
+        var sample = RemoteAuthorization.Timing(total: Int((interval.duration * 1000).rounded()))
+        if let last = metrics.transactionMetrics.last {
+            if last.isReusedConnection || last.connectStartDate != nil || last.requestStartDate != nil {
+                sample.reused = last.isReusedConnection
+            }
+            sample.dnsStart = ms(last.domainLookupStartDate)
+            sample.dnsEnd = ms(last.domainLookupEndDate)
+            sample.connectStart = ms(last.connectStartDate)
+            sample.connectEnd = ms(last.connectEndDate)
+            sample.tlsStart = ms(last.secureConnectionStartDate)
+            sample.tlsEnd = ms(last.secureConnectionEndDate)
+            sample.sendStart = ms(last.requestStartDate)
+            sample.sendEnd = ms(last.requestEndDate)
+            sample.responseStart = ms(last.responseStartDate)
+            sample.responseEnd = ms(last.responseEndDate)
+        }
+        lock.withLock { timing = sample }
+    }
+    #endif
+
+    // The data task knows whether it actually timed out. Its metrics alone
+    // cannot distinguish an incomplete transaction from a cancelled one.
+    func result(failed: Bool, timedOut: Bool = false) -> RemoteAuthorization.Timing {
+        let elapsed = Int(((ProcessInfo.processInfo.systemUptime - started) * 1000).rounded())
+        var value = lock.withLock { timing } ?? RemoteAuthorization.Timing(total: max(0, elapsed))
+        value.failed = failed
+        value.timedOut = timedOut
+        return value
+    }
+}
+
 /// Control traffic and optionally one encrypted small file. Bearer credentials never follow
 /// a redirect or enter an SDP/DataChannel.
 final class PaCoreHTTPS: NSObject, ControlTransport, SmallFileTransport, URLSessionTaskDelegate, @unchecked Sendable {
     let origin: PaCoreOrigin
     private let session: URLSession
+    private let authorizationMetrics: RemoteAuthorization.MetricsSink?
 
-    init(origin: PaCoreOrigin, remoteChecks: Bool = false) {
+    init(origin: PaCoreOrigin, remoteChecks: Bool = false,
+         authorizationMetrics: RemoteAuthorization.MetricsSink? = nil) {
         self.origin = origin
+        self.authorizationMetrics = remoteChecks ? authorizationMetrics : nil
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = remoteChecks ? 3 : 30
-        config.timeoutIntervalForResource = remoteChecks ? 3.5 : 50
+        config.timeoutIntervalForRequest = remoteChecks ? Double(RemoteAuthorization.requestMS) / 1000 : 30
+        config.timeoutIntervalForResource = remoteChecks ? Double(RemoteAuthorization.resourceMS) / 1000 : 50
         config.httpMaximumConnectionsPerHost = remoteChecks ? 1 : 5
         session = URLSession(configuration: config)
         super.init()
@@ -128,7 +184,25 @@ final class PaCoreHTTPS: NSObject, ControlTransport, SmallFileTransport, URLSess
         }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-        let (data, response) = try await session.data(for: request, delegate: self)
+        let data: Data, response: URLResponse
+        if let authorizationMetrics, method == "GET", path == "/auth/me", token != nil, body == nil {
+            let probe = AuthTaskProbe()
+            do {
+                (data, response) = try await session.data(for: request, delegate: probe)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if !Task.isCancelled {
+                    await authorizationMetrics(probe.result(failed: !(200...299).contains(status)))
+                }
+            } catch {
+                if !Task.isCancelled {
+                    let timeout = (error as? URLError)?.code == .timedOut
+                    await authorizationMetrics(probe.result(failed: true, timedOut: timeout))
+                }
+                throw error
+            }
+        } else {
+            (data, response) = try await session.data(for: request, delegate: self)
+        }
         guard let http = response as? HTTPURLResponse, http.url == url, !(300..<400).contains(http.statusCode),
               data.count <= 64 * 1024 * 1024
         else { throw PaError.mismatch }
@@ -239,11 +313,12 @@ struct API: Sendable {
 
     func me() async throws -> Account { try await call("GET", "/auth/me") }
 
-    // One reusable, short-deadline session per viewer. Authorization checks
-    // must not queue behind long polling, transfers or ICE signaling.
-    func remoteAuthorization() -> API {
+    // Each call creates a separate session. Never share the authorization
+    // connection with event polling, file transfers or signaling.
+    func remoteCheckSession(authorizationMetrics: RemoteAuthorization.MetricsSink? = nil) -> API {
         guard let http = transport as? PaCoreHTTPS else { return self }
-        return API(PaCoreHTTPS(origin: http.origin, remoteChecks: true), token: token)
+        return API(PaCoreHTTPS(origin: http.origin, remoteChecks: true,
+                              authorizationMetrics: authorizationMetrics), token: token)
     }
     func logout() async throws { try await action("/auth/logout", Empty()) }
     func heartbeat(fileDirect: Bool = false, historyDirect: Bool = false) async throws {

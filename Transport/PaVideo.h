@@ -10,6 +10,7 @@ FOUNDATION_EXPORT void PaDetachRenderer(RTCVideoTrack *track, id<RTCVideoRendere
 typedef void (^PaStatsHandler)(NSInteger drops, NSInteger bufferMS, NSInteger emitted,
                                NSInteger jitterMS, NSInteger pathMS);
 FOUNDATION_EXPORT void PaReadRemoteStats(RTCPeerConnection *connection, PaStatsHandler completion);
+FOUNDATION_EXPORT void PaReadTurnPath(RTCPeerConnection *connection, void (^completion)(NSUInteger flags));
 
 @interface PaRTPDisplay : UIView <RTCVideoRenderer>
 @property(nonatomic,readonly) CGSize videoSize;

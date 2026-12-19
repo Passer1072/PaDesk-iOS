@@ -68,6 +68,40 @@ void PaReadRemoteStats(RTCPeerConnection *connection, PaStatsHandler completion)
     }];
 }
 
+// This is a relay-only connection. Checks describe all pairs, but a route
+// and its first-hop protocol come only from the selected transport.
+void PaReadTurnPath(RTCPeerConnection *connection, void (^completion)(NSUInteger)) {
+    [connection statisticsWithCompletionHandler:^(RTCStatisticsReport *report) {
+        NSUInteger flags = 0;
+        for (RTCStatistics *item in report.statistics.allValues) {
+            NSDictionary<NSString *, NSObject *> *v = item.values;
+            if ([item.type isEqualToString:@"candidate-pair"]) {
+                if (PaCounter(v[@"requestsSent"]).unsignedLongLongValue) flags |= 1u << 0;
+                if (PaCounter(v[@"requestsReceived"]).unsignedLongLongValue) flags |= 1u << 1;
+                if (PaCounter(v[@"responsesReceived"]).unsignedLongLongValue) flags |= 1u << 2;
+                if (PaCounter(v[@"responsesSent"]).unsignedLongLongValue) flags |= 1u << 3;
+            } else if ([item.type isEqualToString:@"transport"]) {
+                if ([v[@"dtlsState"] isEqual:@"connected"]) flags |= 1u << 5;
+                if ([v[@"dtlsState"] isEqual:@"failed"]) flags |= 1u << 6;
+                NSObject *selected = v[@"selectedCandidatePairId"];
+                if (![selected isKindOfClass:NSString.class]) continue;
+                RTCStatistics *pair = report.statistics[(NSString *)selected];
+                if (![pair.type isEqualToString:@"candidate-pair"]) continue;
+                flags |= 1u << 4;
+                NSObject *local = pair.values[@"localCandidateId"];
+                if (![local isKindOfClass:NSString.class]) continue;
+                RTCStatistics *candidate = report.statistics[(NSString *)local];
+                if (![candidate.values[@"candidateType"] isEqual:@"relay"]) continue;
+                NSObject *proto = candidate.values[@"relayProtocol"];
+                if ([proto isEqual:@"udp"]) flags |= 1u << 7;
+                if ([proto isEqual:@"tls"]) flags |= 1u << 8;
+                if ([proto isEqual:@"tcp"]) flags |= 1u << 9;
+            }
+        }
+        completion(flags);
+    }];
+}
+
 @implementation PaRTPDisplay {
     RTCMTLVideoView *_canvas;
     NSUInteger _count;
