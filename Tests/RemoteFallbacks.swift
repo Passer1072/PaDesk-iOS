@@ -8,8 +8,10 @@ private struct RelayFixture: ControlTransport {
     func send(method: String, path: String, token: String?, body: Data?) async throws -> (Int,Data) {
         guard method == "POST", path == "/sessions/turn", token != nil, let body,
               try Wire.decode([String:String].self,body) == expected else { throw CheckFailure(line:#line) }
+        let t = Wire.now
         return (200,try JSONSerialization.data(withJSONObject:[
-            "urls":[turnURL], "username":"fixture", "credential":"fixture", "expires_at":Wire.now + 240]))
+            "urls":[turnURL], "username":"fixture", "credential":"fixture",
+            "issued_at":t,"expires_at":t + 86_400]))
     }
 }
 
@@ -104,16 +106,26 @@ func testRemoteFallbacks() async throws {
     let api = try API(RelayFixture(expected:["peer":pc.id,"grant":grant,"sid":sid]))
         .authenticated(String(repeating:"a",count:64))
     let auth = try await attempt.relayCredentials(api)
-    try expect(try auth.lifetime(now:auth.expires_at - 300) == 295)
-    try reject { _ = try auth.lifetime(now:auth.expires_at - 301) }
-    try reject { _ = try auth.lifetime(now:auth.expires_at) }
-    var skew = auth
-    skew.issued_at = auth.expires_at - 300
-    try expect(try skew.lifetime(now:auth.expires_at - 303) == 295)
-    skew.issued_at = auth.expires_at - 301
-    try reject { _ = try skew.lifetime(now:auth.expires_at - 300) }
+    let t = auth.issued_at
+    try expect(try auth.lifetime(now:t) == 86_395)
+    try expect(try auth.lifetime(now:t - 3) == 86_395)
+    try expect(try auth.lifetime(now:t + 3) == 86_392)
+    try reject { _ = try auth.lifetime(now:t - 46) }
+    try reject { _ = try auth.lifetime(now:t + 46) }
+    func lease(_ seconds: Int) -> RemoteTURN {
+        RemoteTURN(username:"a",credential:"b",urls:[turnURL],issued_at:t,expires_at:t + seconds)
+    }
+    try expect(try lease(3600).lifetime(now:t) == 3595)
+    try reject { _ = try lease(86_401).lifetime(now:t) }
+    try reject { _ = try lease(20).lifetime(now:t + 20) }
+    try reject { _ = try lease(20).lifetime(now:t + 21) }
+    try reject { _ = try lease(20).lifetime(now:t + 15) }
+    try reject { _ = try lease(-1).lifetime(now:t) }
+    let missing = try JSONSerialization.data(withJSONObject:[
+        "urls":[turnURL],"username":"a","credential":"b","expires_at":t + 120])
+    try reject { _ = try Wire.decode(RemoteTURN.self,missing) }
     try reject { _ = try RemoteTURN(username:"a",credential:"b",urls:["turn:example.org:3478"],
-                                    expires_at:Wire.now + 120).lifetime() }
+                                    issued_at:t,expires_at:t + 120).lifetime(now:t) }
     try reject { _ = try attempt.selectTURN(answer) }
     let message = try attempt.selectTURN(offer)
     try expect(message.t == "turn" && message.grant == grant && message.key == nil)

@@ -110,7 +110,7 @@ struct ViewerScreen: View {
 
     private var routeStatus: some View {
         Text(viewer.recovering ? "网络恢复中" :
-             (viewer.viaTURN && viewer.turnSeconds <= 30 ? "TURN · 剩余 \(viewer.turnSeconds) 秒" : viewer.routeTitle))
+             (viewer.viaTURN && viewer.turnSeconds <= 60 ? "TURN 即将到期，请重连" : viewer.routeTitle))
             .font(.caption.weight(.semibold))
             .foregroundStyle(viewer.viaHome || viewer.viaTURN || viewer.recovering ? Color.orange : Color(rgb:0x75dfb6))
     }
@@ -205,8 +205,10 @@ private struct Quality: View {
                     if viewer.viaHome {
                         Help("连接方式","\(viewer.directFailure)。手机和电脑分别直连 PaCore，按需更新桌面变化区域。")
                     } else if viewer.viaTURN {
-                        LabeledContent("剩余时间",value:"\(viewer.turnSeconds) 秒")
-                        Help("连接方式","直连和家庭中转均未建立。当前使用 Cloudflare TURN 转发加密数据，达到时间或流量上限后自动结束。")
+                        if viewer.turnSeconds <= 60 {
+                            LabeledContent("凭据即将到期",value:"\(viewer.turnSeconds) 秒")
+                        }
+                        Help("连接方式","直连和家庭中转均未建立。Cloudflare TURN 正在转发加密数据，凭据到期后请重新发起远控。")
                     }
                 }
                 if !viewer.viaHome && !viewer.viaTURN {

@@ -10,8 +10,7 @@ enum RemoteTrace {
 struct RemoteTURN: Decodable, Sendable {
     let username, credential: String
     let urls: [String]
-    let expires_at: Int
-    var issued_at: Int? = nil
+    let issued_at, expires_at: Int
 
     private static let allowed: Set<String> = [
         "turn:turn.cloudflare.com:3478?transport=udp",
@@ -20,14 +19,16 @@ struct RemoteTURN: Decodable, Sendable {
         "turns:turn.cloudflare.com:443?transport=tcp"
     ]
     func lifetime(now: Int = Wire.now) throws -> Int {
-        let base = issued_at ?? now
-        guard (now-45...now+45).contains(base) || issued_at == nil,
-              (base + 10...base + 300).contains(expires_at),
+        // Allow a small difference between the server and phone clocks. Never
+        // grant more than the signed-in server's TTL, even if this clock is slow.
+        guard (now-45...now+45).contains(issued_at),
+              (issued_at + 10...issued_at + 86_400).contains(expires_at),
+              expires_at > now + 5,
               (1...Self.allowed.count).contains(urls.count), Set(urls).count == urls.count,
               urls.allSatisfy(Self.allowed.contains),
               [username,credential].allSatisfy({ (1...1024).contains($0.utf8.count)
                   && $0.utf8.allSatisfy { (33...126).contains($0) } }) else { throw PaError.mismatch }
-        return expires_at - base - 5
+        return expires_at - max(issued_at, now) - 5
     }
 
     // One data-only offer and answer with complete ICE. Only the viewer gets

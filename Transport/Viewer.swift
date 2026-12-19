@@ -64,6 +64,7 @@ final class Viewer: Identifiable {
     @ObservationIgnored private var homeRequested = false
     @ObservationIgnored private var homeFailure = ""
     @ObservationIgnored private var turnUntil = 0
+    @ObservationIgnored private var turnExpiresAt = 0
     @ObservationIgnored private let began = monotonicMS()
     @ObservationIgnored private var interruption = 0
     @ObservationIgnored private var lastVerified = monotonicMS()
@@ -348,6 +349,8 @@ final class Viewer: Identifiable {
                 guard stage == .connecting, viaTURN else { return }
                 turnSeconds = try lease.lifetime()
                 turnUntil = requestedAt + turnSeconds * 1000
+                turnExpiresAt = lease.expires_at - 5
+                guard monotonicMS() < turnUntil else { turnExpired(); return }
                 deadline = min(turnUntil, monotonicMS() + 18_000)
                 connectingHint = "正在连接 Cloudflare TURN"
                 let link = try RTCLine(remote:true,turn:lease)
@@ -355,7 +358,7 @@ final class Viewer: Identifiable {
                 let sdp = try await link.offer()
                 try Task.checkCancellation()
                 guard line === link, stage == .connecting else { return }
-                guard monotonicMS() < turnUntil else { turnExpired(); return }
+                guard monotonicMS() < turnUntil, Wire.now < turnExpiresAt else { turnExpired(); return }
                 let offer = try handshake.selectTURN(sdp)
                 trace("remote_turn_offer")
                 deadline = monotonicMS() + 25_000
@@ -363,8 +366,19 @@ final class Viewer: Identifiable {
             } catch {
                 guard !Task.isCancelled, stage == .connecting else { return }
                 if turnUntil == 0 {
-                    trace("remote_turn_disabled")
-                    stop(failure + " 本次无法使用免费 TURN 中转。")
+                    let explanation: String
+                    switch error as? PaError {
+                    case .api(_, "turn_disabled"), .api(404, _):
+                        trace("remote_turn_disabled")
+                        stop(failure + " PaCore 暂未提供 TURN 中转。")
+                        return
+                    case .api(401, _), .api(403, _): explanation = "未获得本次中转授权，请重新发起远控。"
+                    case .api(429, _): explanation = "中转请求过于频繁，请稍后重试。"
+                    case .mismatch: explanation = "TURN 凭据未通过校验，请检查设备时间。"
+                    default: explanation = "暂时无法获取 TURN 凭据，请稍后重试。"
+                    }
+                    trace("remote_turn_fail")
+                    stop(failure + " " + explanation)
                 } else {
                     trace("remote_turn_fail")
                     stop(failure + " TURN 连接未建立。")
@@ -375,12 +389,12 @@ final class Viewer: Identifiable {
 
     private func turnExpired() {
         trace("remote_turn_expired")
-        stop("本次 TURN 中转已达到使用上限。")
+        stop("本次 TURN 凭据已到期，请重新发起远控。")
     }
     private func hostEnded(_ cause: String?) {
-        if viaTURN && cause == "turn_limit" {
+        if viaTURN && cause == "turn_expired" {
             trace("remote_turn_expired")
-            stop("本次 TURN 中转已达到使用上限。",notify:false)
+            stop("本次 TURN 凭据已到期，请重新发起远控。",notify:false)
         } else { stop("主机已结束共享",notify:false) }
     }
 
@@ -551,8 +565,11 @@ final class Viewer: Identifiable {
     private func tick() {
         let now = monotonicMS()
         if viaTURN && turnUntil > 0 {
-            if now >= turnUntil { turnExpired(); return }
-            turnSeconds = (turnUntil - now + 999) / 1000
+            // Uptime may not include device sleep. Wall-clock corrections can
+            // shorten a lease but must not extend the monotonic deadline.
+            let remaining = min((turnUntil - now + 999) / 1000, turnExpiresAt - Wire.now)
+            if remaining <= 0 { turnExpired(); return }
+            turnSeconds = remaining
         }
         if stage != .ended && now - lastVerified > 13_000 {
             stop("无法继续验证设备授权，请检查网络后重试。")
