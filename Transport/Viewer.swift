@@ -299,7 +299,9 @@ final class Viewer: Identifiable {
                 readHome(link,route)
             } catch {
                 if !Task.isCancelled && stage != .ended {
-                    if (error as? PaError)?.permanent == true { stop(friendly(error)) }
+                    if homeRequested, let failure = error as? PaError, case .api(404,_) = failure {
+                        tryTURN(homeFailure)
+                    } else if (error as? PaError)?.permanent == true { stop(friendly(error)) }
                     else { tryTURN(homeFailure) }
                 }
             }
@@ -333,16 +335,20 @@ final class Viewer: Identifiable {
         line?.close()
         line = nil
         homePackets = nil
-        deadline = monotonicMS() + 20_000
+        // Host registration can itself be late. Do not spend ICE's time
+        // allowance waiting for PaCore to return a short-lived credential.
+        deadline = monotonicMS() + 12_000
         connectingHint = "正在申请 TURN 中转"
         negotiation = Task { [weak self] in
             guard let self else { return }
             do {
+                let requestedAt = monotonicMS()
                 let lease = try await handshake.relayCredentials(desk.api)
                 try Task.checkCancellation()
                 guard stage == .connecting, viaTURN else { return }
                 turnSeconds = try lease.lifetime()
-                turnUntil = monotonicMS() + turnSeconds * 1000
+                turnUntil = requestedAt + turnSeconds * 1000
+                deadline = min(turnUntil, monotonicMS() + 18_000)
                 connectingHint = "正在连接 Cloudflare TURN"
                 let link = try RTCLine(remote:true,turn:lease)
                 line = link

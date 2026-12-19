@@ -11,6 +11,7 @@ struct RemoteTURN: Decodable, Sendable {
     let username, credential: String
     let urls: [String]
     let expires_at: Int
+    var issued_at: Int? = nil
 
     private static let allowed: Set<String> = [
         "turn:turn.cloudflare.com:3478?transport=udp",
@@ -19,12 +20,14 @@ struct RemoteTURN: Decodable, Sendable {
         "turns:turn.cloudflare.com:443?transport=tcp"
     ]
     func lifetime(now: Int = Wire.now) throws -> Int {
-        guard (now + 10...now + 300).contains(expires_at),
+        let base = issued_at ?? now
+        guard (now-45...now+45).contains(base) || issued_at == nil,
+              (base + 10...base + 300).contains(expires_at),
               (1...Self.allowed.count).contains(urls.count), Set(urls).count == urls.count,
               urls.allSatisfy(Self.allowed.contains),
               [username,credential].allSatisfy({ (1...1024).contains($0.utf8.count)
                   && $0.utf8.allSatisfy { (33...126).contains($0) } }) else { throw PaError.mismatch }
-        return expires_at - now - 5
+        return expires_at - base - 5
     }
 
     // One data-only offer and answer with complete ICE. Only the viewer gets

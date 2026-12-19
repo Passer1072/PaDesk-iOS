@@ -107,6 +107,11 @@ func testRemoteFallbacks() async throws {
     try expect(try auth.lifetime(now:auth.expires_at - 300) == 295)
     try reject { _ = try auth.lifetime(now:auth.expires_at - 301) }
     try reject { _ = try auth.lifetime(now:auth.expires_at) }
+    var skew = auth
+    skew.issued_at = auth.expires_at - 300
+    try expect(try skew.lifetime(now:auth.expires_at - 303) == 295)
+    skew.issued_at = auth.expires_at - 301
+    try reject { _ = try skew.lifetime(now:auth.expires_at - 300) }
     try reject { _ = try RemoteTURN(username:"a",credential:"b",urls:["turn:example.org:3478"],
                                     expires_at:Wire.now + 120).lifetime() }
     try reject { _ = try attempt.selectTURN(answer) }

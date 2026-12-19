@@ -43,6 +43,7 @@ final class RTCLine: NSObject, @unchecked Sendable {
     private var remoteReady = false
 
     private let desktop: Bool
+    private let relayOnly: Bool
     private var interrupted = false
     private var failedCandidates = 0
     private var publicPath = false
@@ -61,6 +62,7 @@ final class RTCLine: NSObject, @unchecked Sendable {
     init(remote: Bool, h264: Bool = false, home: Bool = false, turn: RemoteTURN? = nil) throws {
         guard !home || (!h264 && !remote), turn == nil || (remote && !h264) else { throw PaError.mismatch }
         desktop = remote || home
+        relayOnly = turn != nil
         let config = RTCConfiguration()
         if let turn {
             _ = try turn.lifetime()
@@ -153,7 +155,13 @@ final class RTCLine: NSObject, @unchecked Sendable {
         let deadline = ContinuousClock.now.advanced(by: .seconds(15))
         while !trickle && connection.iceGatheringState != .complete {
             guard !isStopped else { throw PaError.disconnected }
-            guard ContinuousClock.now < deadline else { throw PaError.timedOut }
+            // A blocked second TURN port must not discard an already usable
+            // relay allocation. The offer still goes through strict relay-only validation.
+            if ContinuousClock.now >= deadline {
+                guard relayOnly, let partial = connection.localDescription?.sdp,
+                      (try? RemoteTURN.validateSDP(partial,viewer:true)) != nil else { throw PaError.timedOut }
+                break
+            }
             try await Task.sleep(for: .milliseconds(40))
         }
         try Task.checkCancellation()
