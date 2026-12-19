@@ -83,7 +83,7 @@ struct MessageTable: UIViewRepresentable {
         }
         func apply(_ next:MessageTable,to table:UITableView) {
             let old = values
-            let changedStyle = next.style.layout != parent.style.layout || next.style.palette != parent.style.palette
+            let changedStyle = next.style != parent.style
             let searchChanged = next.model.query != lastQuery
             let jump = next.jumpID != lastJump ? next.jumpID : nil
             lastQuery = next.model.query
@@ -142,7 +142,7 @@ private struct Bubble: View {
     @Environment(\.verticalSizeClass) private var verticalSize
     private var mine: Bool { row.message.from == desk.me.id }
     private var attachment: Bool { row.body?.attachment != nil }
-    private var ink: Color { mine && style.palette == 3 ? .white : style.ink }
+    private var ink: Color { style.ink }
     var body: some View {
         if row.message.retracted {
             Text("消息已撤回").font(.subheadline).foregroundStyle(style.muted)
@@ -200,8 +200,25 @@ private struct Bubble: View {
                 }
                 .padding(.horizontal,13).padding(.vertical,10)
                 .foregroundStyle(ink)
-                .background(mine ? style.outgoing : style.incoming,
-                            in:RoundedRectangle(cornerRadius:style.bubble,style:.continuous))
+                .background(
+                    mine ? style.outgoing : style.incoming,
+                    in: UnevenRoundedRectangle(
+                        topLeadingRadius: style.bubble,
+                        bottomLeadingRadius: mine ? style.bubble : 6,
+                        bottomTrailingRadius: mine ? 6 : style.bubble,
+                        topTrailingRadius: style.bubble,
+                        style: .continuous
+                    )
+                )
+                .overlay(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: style.bubble,
+                        bottomLeadingRadius: mine ? style.bubble : 6,
+                        bottomTrailingRadius: mine ? 6 : style.bubble,
+                        topTrailingRadius: style.bubble,
+                        style: .continuous
+                    ).stroke(mine ? style.outBorder : style.inBorder, lineWidth: 1)
+                )
                 .contextMenu { actions }
                 .accessibilityActions { actions }
                 if !mine {

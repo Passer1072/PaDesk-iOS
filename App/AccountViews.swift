@@ -316,33 +316,6 @@ struct Invitations: View {
     }
 }
 
-struct AppearanceView: View {
-    @AppStorage("palette") private var palette = 0
-    @AppStorage("layout") private var layout = 0
-    @Environment(\.deskStyle) private var style
-    var body: some View {
-        Form {
-            Section("配色") {
-                ForEach(0..<4,id:\.self) { index in
-                    Button { palette = index } label: {
-                        HStack {
-                            Circle().fill(Style(index).accent).frame(width:26,height:26)
-                            Text(verbatim:Style.names[index]).foregroundStyle(style.ink)
-                            Spacer()
-                            if palette == index { Image(systemName:"checkmark") }
-                        }.frame(minHeight:44)
-                    }.accessibilityAddTraits(palette == index ? .isSelected : [])
-                }
-            }.listRowBackground(style.panel)
-            Section("会话布局") {
-                Picker("布局",selection:$layout) {
-                    ForEach(0..<4,id:\.self) { index in Text(verbatim:Style.layouts[index]).tag(index) }
-                }.pickerStyle(.inline).labelsHidden()
-            }.listRowBackground(style.panel)
-        }.page(style).navigationTitle("外观")
-    }
-}
-
 struct ServicesView: View {
     let desk: Desk
     @Environment(\.deskStyle) private var style

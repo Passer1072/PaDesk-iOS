@@ -1,5 +1,43 @@
 import Foundation
 
+/// A relative clock only. No identifiers, filenames, addresses or payloads leave the queue.
+struct ArchiveTiming: Sendable {
+    private let start = DispatchTime.now().uptimeNanoseconds
+    @MainActor func trace(_ event: String) {
+        RemoteTrace.sink?(event,Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000))
+    }
+}
+
+/// Files without the HTTPS option get the bridge's full ICE budget. Never race the file
+/// command itself: an ambiguous PUT must be reconciled against PaCore's bitmap on retry.
+func openArchiveChannel(fastFallback: Bool, budget: Duration = .seconds(6),
+                        connect: @escaping @Sendable () async throws -> Void) async throws {
+    let clock = ArchiveTiming()
+    do {
+        if fastFallback {
+            try await withThrowingTaskGroup(of:Void.self) { tasks in
+                tasks.addTask { try await connect() }
+                tasks.addTask {
+                    try await Task.sleep(for:budget)
+                    throw PaError.timedOut
+                }
+                defer { tasks.cancelAll() }
+                _ = try await tasks.next()
+            }
+        } else {
+            try await connect()
+        }
+        try Task.checkCancellation()
+        await clock.trace("archive_connected")
+    } catch {
+        try Task.checkCancellation()
+        if let failure = ArchiveUnavailable(error) {
+            await clock.trace(failure.reason == .timedOut ? "archive_timeout" : "archive_disconnected")
+        }
+        throw error
+    }
+}
+
 /// A network error before any archive command was sent. A missing acknowledgement after a PUT
 /// is deliberately not converted to this type. Retry then checks the server's received bitmap.
 struct ArchiveUnavailable: Error {
@@ -98,12 +136,16 @@ struct ArchiveDecoder {
 }
 
 protocol ArchiveTransport: Sendable {
+    /// A second channel keeps post-delivery copies from occupying the interactive queue.
+    /// A single-channel implementation stays serialized.
+    func backgroundLink() -> (any ArchiveTransport)?
     /// GET responses return a nonce-prefixed packet. PUT returns empty data after the server ack.
-    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int) async throws -> Data
+    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int, fastFallback: Bool) async throws -> Data
     func stop() async
 }
 
 extension ArchiveTransport {
+    func backgroundLink() -> (any ArchiveTransport)? { nil }
     func stop() async {}
 }
 
@@ -127,12 +169,13 @@ struct TransferPipeline: Sendable {
             let packet = try store.authenticatedPacket(file, index: i)
             let request = try ArchiveRequest(id: file.id, index: i, packet: packet)
             let reply: Data
-            do { reply = try await link.exchange(request, packet: packet, expected: 0) }
+            let eligible = SmallFallback.eligible(file,kind:kind,index:i,advertised:smallFileBytes)
+            let clock = ArchiveTiming()
+            do { reply = try await link.exchange(request, packet: packet, expected: 0, fastFallback:eligible) }
             catch let unavailable as ArchiveUnavailable {
                 try Task.checkCancellation()
-                guard SmallFallback.eligible(file,kind:kind,index:i,advertised:smallFileBytes) else {
-                    throw unavailable.reason
-                }
+                guard eligible else { throw unavailable.reason }
+                await clock.trace("archive_https")
                 reply = try await api.exchangeSmall(file,kind:kind,index:i,advertised:smallFileBytes,packet:packet)
             }
             guard reply.isEmpty else { throw PaError.mismatch }
@@ -193,8 +236,10 @@ struct TransferPipeline: Sendable {
         try Task.checkCancellation()
         let request = try ArchiveRequest(id:file.id,index:index,packet:nil)
         let packet: Data
+        let eligible = SmallFallback.eligible(file,kind:kind,index:index,advertised:smallFileBytes)
+        let clock = ArchiveTiming()
         do {
-            packet = try await link.exchange(request,packet:nil,expected:length+Wire.overhead)
+            packet = try await link.exchange(request,packet:nil,expected:length+Wire.overhead,fastFallback:eligible)
         } catch {
             // A network error can leave the peer as the only available path.
             // Never use the peer to override a denied, missing or invalid file.
@@ -207,8 +252,8 @@ struct TransferPipeline: Sendable {
                 return true
             }
             try Task.checkCancellation()
-            guard unavailable != nil, SmallFallback.eligible(file,kind:kind,index:index,advertised:smallFileBytes)
-            else { throw failure }
+            guard unavailable != nil, eligible else { throw failure }
+            await clock.trace("archive_https")
             packet = try await api.exchangeSmall(file,kind:kind,index:index,advertised:smallFileBytes,packet:nil)
         }
         try Task.checkCancellation()

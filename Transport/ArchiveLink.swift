@@ -9,6 +9,8 @@ actor ArchiveLink: ArchiveTransport {
 
     init(api: API) { self.api = api }
 
+    nonisolated func backgroundLink() -> (any ArchiveTransport)? { ArchiveLink(api:api) }
+
     func stop() async { disconnect() }
     private func disconnect() {
         idle?.cancel()
@@ -17,25 +19,27 @@ actor ArchiveLink: ArchiveTransport {
         line = nil
     }
 
-    private func open() async throws -> RTCLine {
+    private func open(fastFallback: Bool) async throws -> RTCLine {
         if let line, line.isOpen { return line }
         disconnect()
         let link = try RTCLine(remote: false)
         line = link
-        let sdp = try await link.offer()
-        let answer = try await api.offer(sdp)
-        try await link.connect(answer)
+        // Trickle both ways so a slow STUN server cannot stall a local connection.
+        // Only race setup. Once a GET/PUT has begun its acknowledgement is authoritative.
+        let api = self.api
+        try await openArchiveChannel(fastFallback:fastFallback) { try await link.connectBridge(api) }
+        guard self.line === link, link.isOpen else { throw PaError.disconnected }
         return link
     }
 
-    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int) async throws -> Data {
+    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int, fastFallback: Bool) async throws -> Data {
         guard !busy else { throw PaError.invalid("其他文件正在传输") }
         busy = true
         idle?.cancel()
         defer { busy = false }
         do {
             let link: RTCLine
-            do { link = try await open() }
+            do { link = try await open(fastFallback:fastFallback) }
             catch {
                 try Task.checkCancellation()
                 if let unavailable = ArchiveUnavailable(error) { throw unavailable }

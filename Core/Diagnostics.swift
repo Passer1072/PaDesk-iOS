@@ -1,0 +1,155 @@
+import Foundation
+import Observation
+
+/// One-way, explicitly enabled, short-lived diagnostic stream. Only structured
+/// counters travel in an authenticated, device-encrypted signal.
+struct DiagnosticEvent: Codable, Equatable {
+    let code: String
+    let ms, seq: Int
+
+    static let allowed: Set<String> = [
+        "debug_start", "debug_stop", "probe_api_ok", "probe_api_fail",
+        "probe_bridge_ok", "probe_bridge_fail", "remote_start", "remote_accept",
+        "remote_offer", "remote_answer", "remote_direct_fail", "remote_home",
+        "remote_home_offer", "remote_home_ice", "remote_home_ice_fail", "remote_home_ready",
+        "remote_home_fail", "remote_turn", "remote_turn_disabled", "remote_turn_offer",
+        "remote_turn_answer", "remote_turn_fail", "remote_turn_expired", "remote_active",
+        "remote_end", "archive_start", "archive_connected", "archive_timeout",
+        "archive_disconnected", "archive_https", "archive_done", "archive_retry",
+        "archive_error",
+    ]
+    init?(_ code: String, _ elapsed: Int, _ sequence: Int) {
+        guard Self.allowed.contains(code), (1...100000).contains(sequence) else { return nil }
+        self.code = code
+        ms = max(0,min(elapsed,900000))
+        seq = sequence
+    }
+}
+
+struct DiagnosticSignal: Encodable {
+    var v = 1
+    var kind = "remote"
+    var t = "diag"
+    let id = Wire.id()
+    let at = Wire.now
+    let from, to, sid: String
+    let events: [DiagnosticEvent]
+}
+
+@MainActor @Observable
+final class DiagnosticMode {
+    private(set) var destination: Device?
+    private(set) var until: Date?
+    private(set) var last: [DiagnosticEvent] = []
+    private(set) var failed = false
+    private(set) var sent = 0
+    @ObservationIgnored private var generation = ""
+    @ObservationIgnored private var expires = ContinuousClock.now
+    @ObservationIgnored private var seq = 0
+    @ObservationIgnored private var pending: [DiagnosticEvent] = []
+    @ObservationIgnored private var worker: Task<Void, Never>?
+    @ObservationIgnored private var expiry: Task<Void, Never>?
+    @ObservationIgnored private var probe: Task<Void, Never>?
+
+    static func canSend(_ desk: Desk, to pc: Device) -> Bool {
+        pc.canHost(for: desk.me) && desk.peers[pc.id]?.public_key == pc.public_key &&
+            desk.peers[pc.id]?.canHost(for: desk.me) == true
+    }
+
+    func start(_ desk: Desk, pc: Device) {
+        guard destination == nil, Self.canSend(desk, to: pc) else { return }
+        let session = Wire.id()
+        generation = session
+        destination = pc
+        seq = 0
+        failed = false
+        sent = 0
+        expires = .now.advanced(by: .seconds(900))
+        until = Date().addingTimeInterval(900)
+        RemoteTrace.sink = { [weak self] code,ms in
+            guard let self, self.generation == session else { return }
+            self.record(code,ms)
+        }
+        expiry = Task { [weak self] in
+            do { try await Task.sleep(for:.seconds(900)) } catch { return }
+            if self?.generation == session { self?.stop() }
+        }
+        worker = Task { [weak self, weak desk] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+                guard let self, self.generation == session else { return }
+                guard let desk, ContinuousClock.now < self.expires, Self.canSend(desk, to: pc) else {
+                    self.stop()
+                    return
+                }
+                guard !self.pending.isEmpty else { continue }
+                let events = Array(self.pending.prefix(12))
+                self.pending.removeFirst(events.count)
+                do {
+                    let signal = DiagnosticSignal(from:desk.me.id,to:pc.id,sid:session,events:events)
+                    let box = try desk.identity.seal(signal,peerKey:pc.public_key)
+                    try await desk.api.sendSignal(id:signal.id,peer:pc.id,encrypted:box)
+                    guard self.generation == session else { return }
+                    self.sent += events.count
+                    self.failed = false
+                } catch {
+                    guard self.generation == session, !Task.isCancelled else { return }
+                    self.failed = true
+                }
+            }
+        }
+        record("debug_start",0)
+        check(desk)
+    }
+
+    func check(_ desk: Desk) {
+        struct Health: Decodable { let ok: Bool; let remote_home: Int? }
+        guard destination != nil, probe == nil else { return }
+        let session = generation
+        probe = Task { [weak self, weak desk] in
+            guard let desk else { return }
+            for (path, code) in [("/health","probe_api"),("/rtc/health","probe_bridge")] {
+                let start = ProcessInfo.processInfo.systemUptime
+                let health: Health? = try? await desk.api.call("GET",path)
+                guard let self, self.generation == session, !Task.isCancelled else { return }
+                let good = health?.ok == true && (path == "/health" || health?.remote_home == 1)
+                self.record(code + (good ? "_ok" : "_fail"),Int((ProcessInfo.processInfo.systemUptime - start)*1000))
+            }
+            if self?.generation == session { self?.probe = nil }
+        }
+    }
+
+    private func record(_ code: String,_ ms: Int) {
+        guard destination != nil, ContinuousClock.now < expires,
+              let event = DiagnosticEvent(code,ms,seq+1) else { return }
+        seq += 1
+        if pending.count == 48 { pending.removeFirst() }
+        pending.append(event)
+        last.insert(event, at:0)
+        if last.count > 40 { last.removeLast() }
+    }
+
+    func stop() {
+        guard destination != nil else { return }
+        RemoteTrace.sink = nil
+        generation = ""
+        worker?.cancel()
+        worker = nil
+        expiry?.cancel()
+        expiry = nil
+        probe?.cancel()
+        probe = nil
+        until = nil
+        destination = nil
+        pending = []
+        last = []
+        failed = false
+        sent = 0
+    }
+
+    deinit {
+        worker?.cancel()
+        expiry?.cancel()
+        probe?.cancel()
+    }
+}

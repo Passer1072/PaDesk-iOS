@@ -213,6 +213,7 @@ struct Checks {
                 try testFiles(root)
                 try testRemote()
                 try testHomeScreen()
+                try await testRemoteFallbacks()
                 try testMessageThumbnail()
                 try testFileProtocol()
                 print("PASS files-direct-v1 signal binding + permissions + ICE/SDP filters + framing")

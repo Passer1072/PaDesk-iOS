@@ -7,9 +7,11 @@ struct Chat: View {
     let model: History
     var inViewer = false
     @Environment(Access.self) private var access
+    @Environment(BurstBus.self) private var bursts
     @Environment(\.deskStyle) private var style
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.verticalSizeClass) private var verticalSize
+    @State private var sendTick = 0
     @State private var mode = Mode.messages
     @State private var searching = false
     @State private var jumping: String?
@@ -36,7 +38,7 @@ struct Chat: View {
         let visible = Set(model.rows.map(\.id))
         return desk.queue.jobs.filter { job in
             guard let message = job.ticket.message, message.to == peer.id,
-                  job.phase != .done, job.phase != .closed else { return false }
+                  job.phase != .done, job.phase != .closed, !job.backgroundCopy else { return false }
             return job.ticket.offer == nil || !visible.contains(message.id)
         }
     }
@@ -83,7 +85,7 @@ struct Chat: View {
                 if mode == .messages { composer }
             }
         }
-        .background(style.paper.ignoresSafeArea())
+        .background((style.layout == 0 && style.glass ? Color.clear : style.paper.opacity(style.glass ? 0.55 : 1.0)).ignoresSafeArea())
         .navigationTitle(desk.display(peer)).navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden,for:.tabBar)
         .toolbar {
@@ -288,12 +290,26 @@ struct Chat: View {
                               staged.contains { desk.queue.editing.contains($0.id) })
                 }
             }
-        }.padding(.horizontal,6).padding(.vertical,6).background(style.panel)
+        }.padding(.horizontal, 8).padding(.vertical, 7)
+        .background {
+            if style.glass {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(style.card.opacity(0.45)))
+            } else {
+                RoundedRectangle(cornerRadius: 24, style: .continuous).fill(style.panel)
+            }
+        }
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(style.line, lineWidth: 1))
+        .padding(.horizontal, 10).padding(.bottom, 6)
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.6), trigger: sendTick) { _, _ in style.fxHaptic }
     }
 
     private func submit() {
         guard !sending, desk.selectedPeer == peer.id else { return }
         let recipient = peer, message = draft, files = staged
+        sendTick += 1
+        bursts.emit(nx: 0.88, ny: 0.90)
         sending = true
         Task {
             defer { sending = false }
@@ -366,7 +382,7 @@ struct Chat: View {
             UIPasteboard.general.setItems([["public.utf8-plain-text":value]],options:[.localOnly:true])
         case .forward:
             if let file = AttachmentRef(row) {
-                if let job = desk.queue.find(file.id), job.phase == .done { selectedForward = .file(job) }
+                if let job = desk.queue.find(file.id), job.localReady { selectedForward = .file(job) }
                 else { detail = file }
             } else if let body = row.body { selectedForward = .text(body.text) }
         case .retract: pendingRetract = row

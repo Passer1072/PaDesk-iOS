@@ -1,5 +1,52 @@
 import Foundation
 
+/// The opt-in diagnostics subscriber receives stage names and elapsed milliseconds only.
+enum RemoteTrace {
+    @MainActor static var sink: ((String, Int) -> Void)?
+}
+
+/// PaCore grants one short-lived relay allocation to the viewer. Credentials stay
+/// in memory and are never encoded in RemoteSignal, diagnostics or local storage.
+struct RemoteTURN: Decodable, Sendable {
+    let username, credential: String
+    let urls: [String]
+    let expires_at: Int
+
+    private static let allowed: Set<String> = [
+        "turn:turn.cloudflare.com:3478?transport=udp",
+        "turn:turn.cloudflare.com:443?transport=udp",
+        "turns:turn.cloudflare.com:5349?transport=tcp",
+        "turns:turn.cloudflare.com:443?transport=tcp"
+    ]
+    func lifetime(now: Int = Wire.now) throws -> Int {
+        guard (now + 10...now + 300).contains(expires_at),
+              (1...Self.allowed.count).contains(urls.count), Set(urls).count == urls.count,
+              urls.allSatisfy(Self.allowed.contains),
+              [username,credential].allSatisfy({ (1...1024).contains($0.utf8.count)
+                  && $0.utf8.allSatisfy { (33...126).contains($0) } }) else { throw PaError.mismatch }
+        return expires_at - now - 5
+    }
+
+    // One data-only offer and answer with complete ICE. Only the viewer gets
+    // TURN credentials. The Windows responder uses its ordinary UDP candidates.
+    static func validateSDP(_ sdp: String, viewer: Bool) throws {
+        guard sdp.hasPrefix("v=0"), sdp.utf8.count <= 65536, !sdp.contains("\0") else { throw PaError.mismatch }
+        let lines = sdp.split(whereSeparator: \.isNewline)
+        let media = lines.filter { $0.hasPrefix("m=") }
+        let addresses = lines.filter { $0.hasPrefix("a=candidate:") }
+        guard media.count == 1, media[0].hasPrefix("m=application "),
+              (1...64).contains(addresses.count) else { throw PaError.mismatch }
+        for line in addresses {
+            let candidate = String(line.dropFirst(2))
+            try ICE(candidate:candidate,sdpMid:nil,sdpMLineIndex:0).validate()
+            let fields = candidate.split(separator:" ")
+            guard fields[2].lowercased() == "udp",
+                  viewer ? fields[7] == "relay" : ["host","srflx","prflx"].contains(fields[7])
+            else { throw PaError.mismatch }
+        }
+    }
+}
+
 struct RemoteSignal: Codable, Equatable {
     var v = 1
     let id, from, to: String
@@ -14,10 +61,12 @@ struct RemoteSignal: Codable, Equatable {
     var complete: Bool?
     var home: Bool?
     var grant, key: String?
+    var turn: Bool?
+    var reason: String?
 }
 
 struct RemoteHandshake {
-    enum State: Equatable { case requesting, accepted, offered, answered, viaHome, active, closed }
+    enum State: Equatable { case requesting, accepted, offered, answered, viaHome, turnOffered, active, closed }
     let me, peer: Device
     let wantControl: Bool
     let allowVideo: Bool
@@ -27,6 +76,7 @@ struct RemoteHandshake {
     private(set) var video = false
     private(set) var trickle = false
     private(set) var homeGrant: String?
+    private(set) var turnGrant: String?
     private var seen: Set<String> = []
     private let started: Int
 
@@ -46,7 +96,7 @@ struct RemoteHandshake {
         guard state == .requesting else { throw PaError.mismatch }
         return RemoteSignal(id: Wire.id(), from: me.id, to: peer.id, sid: sid, t: "request",
                             control: wantControl, formats: allowVideo ? ["h264-rtp-v1","jpeg-v1"] : ["jpeg-v1"],
-                            trickle: true, home: true)
+                            trickle: true, home: true, turn: true)
     }
 
     mutating func offer(_ sdp: String) throws -> RemoteSignal {
@@ -56,6 +106,8 @@ struct RemoteHandshake {
     }
     mutating func activate() throws {
         guard state == .answered || state == .viaHome else { throw PaError.mismatch }
+        homeGrant = nil
+        turnGrant = nil
         state = .active
     }
     mutating func selectHome() throws -> (RemoteSignal, HomeRoute) {
@@ -70,6 +122,16 @@ struct RemoteHandshake {
         trickle = false
         return (signal,route)
     }
+    func relayCredentials(_ api: API) async throws -> RemoteTURN {
+        guard state == .viaHome, let grant = turnGrant else { throw PaError.mismatch }
+        return try await api.post("/sessions/turn", ["peer":peer.id,"sid":sid,"grant":grant])
+    }
+    mutating func selectTURN(_ sdp: String) throws -> RemoteSignal {
+        guard state == .viaHome, let grant = turnGrant else { throw PaError.mismatch }
+        try RemoteTURN.validateSDP(sdp,viewer:true)
+        state = .turnOffered
+        return RemoteSignal(id:Wire.id(),from:me.id,to:peer.id,sid:sid,t:"turn",sdp:sdp,grant:grant)
+    }
     func ice(_ batch: ICEBatch) throws -> RemoteSignal {
         guard trickle, [.offered,.answered,.active].contains(state) else { throw PaError.mismatch }
         try batch.validate()
@@ -79,6 +141,8 @@ struct RemoteHandshake {
     mutating func end() -> RemoteSignal {
         state = .closed
         granted = false
+        homeGrant = nil
+        turnGrant = nil
         return RemoteSignal(id: Wire.id(), from: me.id, to: peer.id, sid: sid, t: "end")
     }
 
@@ -104,10 +168,17 @@ struct RemoteHandshake {
             video = sig.format == "h264-rtp-v1"
             trickle = sig.trickle == true
             homeGrant = sig.home == true ? sig.id : nil
+            turnGrant = sig.turn == true ? homeGrant : nil
             state = .accepted
         case "answer":
             guard state == .offered else { return nil }
             guard let sdp = sig.sdp, !sdp.isEmpty, sdp.utf8.count <= 65_536 else { throw PaError.mismatch }
+            state = .answered
+        case "turn-answer":
+            guard state == .turnOffered else { return nil }
+            guard let grant = turnGrant, sig.grant == grant, let sdp = sig.sdp else { throw PaError.mismatch }
+            try RemoteTURN.validateSDP(sdp,viewer:false)
+            turnGrant = nil
             state = .answered
         case "ice":
             guard trickle, [.offered,.answered,.active].contains(state),
@@ -115,6 +186,8 @@ struct RemoteHandshake {
             try ICEBatch(values:values,complete:complete).validate()
         case "end","reject":
             granted = false
+            homeGrant = nil
+            turnGrant = nil
             state = .closed
         default: return nil
         }

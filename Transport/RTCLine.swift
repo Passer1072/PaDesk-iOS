@@ -58,21 +58,25 @@ final class RTCLine: NSObject, @unchecked Sendable {
         }
     }
 
-    init(remote: Bool, h264: Bool = false, home: Bool = false) throws {
-        guard !home || (!h264 && !remote) else { throw PaError.mismatch }
+    init(remote: Bool, h264: Bool = false, home: Bool = false, turn: RemoteTURN? = nil) throws {
+        guard !home || (!h264 && !remote), turn == nil || (remote && !h264) else { throw PaError.mismatch }
         desktop = remote || home
         let config = RTCConfiguration()
-        config.iceServers = [RTCIceServer(urlStrings: ["stun:stun.cloudflare.com:3478"])]
+        if let turn {
+            _ = try turn.lifetime()
+            config.iceTransportPolicy = .relay
+            config.iceServers = [RTCIceServer(urlStrings:turn.urls,username:turn.username,credential:turn.credential)]
+        } else {
+            config.iceServers = [RTCIceServer(urlStrings: ["stun:stun.cloudflare.com:3478"])]
+        }
         config.sdpSemantics = .unifiedPlan
         config.bundlePolicy = .maxBundle
         config.tcpCandidatePolicy = .disabled
-        if desktop {
-            // Include metered and native IPv6 paths. Skip unrouteable link-local interfaces.
-            config.candidateNetworkPolicy = .all
-            config.disableIPV6OnWiFi = false
-            config.maxIPv6Networks = 8
-            config.disableLinkLocalNetworks = true
-        }
+        // Archive and remote channels both need metered and native IPv6 routes.
+        config.candidateNetworkPolicy = .all
+        config.disableIPV6OnWiFi = false
+        config.maxIPv6Networks = 8
+        config.disableLinkLocalNetworks = true
         guard let pc = Self.factory.peerConnection(with: config, constraints: Self.constraints(), delegate: nil)
         else { throw PaError.disconnected }
         connection = pc
@@ -158,50 +162,25 @@ final class RTCLine: NSObject, @unchecked Sendable {
         return sdp
     }
 
-    func connectHome(_ api: API) async throws {
-        struct Offer: Encodable {
-            let type = "offer", trickle = true
-            let sdp: String
-        }
-        struct Answer: Decodable { let type,sid,sdp: String }
-        struct Finish: Encodable {
-            let type = "ice"
-            let sid,sdp: String
-        }
-        struct Candidates: Decodable {
-            let type,sid: String
-            let complete: Bool
-            let candidates: [ICE]
-        }
-        guard channels[.home] != nil else { throw PaError.mismatch }
+    func connectBridge(_ api: API,
+                       progress: @escaping @Sendable (BridgeICE.Stage) async -> Void = { _ in }) async throws {
+        guard channels.count == 1, channels[.home] != nil || channels[.archive] != nil else { throw PaError.mismatch }
         let sdp = try await offer(trickle: true)
-        let reply: Answer = try await api.post("/rtc/offer",Offer(sdp:sdp))
-        guard reply.type == "answer", Wire.isDigest(reply.sid) else { throw PaError.mismatch }
-        // Fast LAN pairing races late STUN. This endpoint only accepts ICE/SDP, never frames.
-        let continuation = Task {
-            let end = ContinuousClock.now.advanced(by:.seconds(5))
-            while !Task.isCancelled && !isStopped && !isOpen &&
-                    connection.iceGatheringState != .complete && ContinuousClock.now < end {
+        try await BridgeICE.connect(api,sdp:sdp,open:{ [self] answer in
+            try await connect(answer)
+        },gather:{ [self] in
+            // Do not consume the only continuation on a host-only snapshot while
+            // cellular STUN is pending. A LAN success cancels this task immediately.
+            let end = ContinuousClock.now.advanced(by:.seconds(15))
+            while !isStopped && !isOpen && connection.iceGatheringState != .complete
+                    && ContinuousClock.now < end {
                 try await Task.sleep(for:.milliseconds(40))
             }
             try Task.checkCancellation()
-            guard !isStopped, !isOpen, let full = connection.localDescription?.sdp,
-                  full.utf8.count <= 65536 else { return }
-            let extra: Candidates = try await api.post("/rtc/offer",Finish(sid:reply.sid,sdp:full))
-            guard !isStopped, !isOpen else { return }
-            guard extra.type == "ice", extra.sid == reply.sid, extra.complete,
-                  extra.candidates.count <= 64 else { throw PaError.mismatch }
-            for item in extra.candidates {
-                try item.validate()
-                guard item.sdpMLineIndex == 0 else { throw PaError.mismatch }
-            }
-            for start in stride(from:0,to:extra.candidates.count,by:16) {
-                let items = Array(extra.candidates.dropFirst(start).prefix(16))
-                try receiveICE(ICEBatch(values:items,complete:start + items.count == extra.candidates.count))
-            }
-        }
-        defer { continuation.cancel() }
-        try await connect(reply.sdp)
+            guard !isStopped, !isOpen else { return nil }
+            guard let full = connection.localDescription?.sdp else { throw PaError.mismatch }
+            return full
+        },accept:{ [self] batch in try receiveICE(batch) },progress:progress)
     }
 
     func connect(_ answer: String) async throws {

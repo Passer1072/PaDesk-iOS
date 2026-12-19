@@ -96,15 +96,31 @@ final class TransferJob: Identifiable {
     var acceptedHere = false
     var pending: Bool { phase == .waiting || phase == .retrying }
     var busy: Bool { phase.active || phase == .queued || pending }
+    // Only a verified server receipt separates delivery from the optional cloud copy.
+    // A thumbnail or a completed upload does not imply that the recipient has the file.
+    var delivered: Bool { ticket.upload && ticket.offer?.delivered == true }
+    var backgroundCopy: Bool { delivered && phase != .done && phase != .closed && ticket.offer?.terminal == false }
+    var attention: Bool { !backgroundCopy && (busy || phase == .failed) }
+    var localReady: Bool { phase == .done || delivered }
+    var showsProgress: Bool { phase.active && !backgroundCopy }
+    var backupLabel: String {
+        switch phase {
+        case .failed: return "云端副本未完成"
+        case .retrying: return "等待重试"
+        case .committing: return "正在保存云端副本"
+        default: return phase.label
+        }
+    }
     var label: String {
         if let offer = ticket.offer {
             if phase == .closed { return offer.terminal ? offer.status : phase.label }
+            if delivered { return "对方已接收" }
             if phase == .waiting {
                 if ticket.upload { return offer.status }
-                return offer.directOnly ? "等待直连 · 仅直连" : "等待对方归档"
+                return offer.directOnly ? "等待直连 · 仅直连" : "等待对方发送"
             }
             if phase == .done, ticket.upload, !archiveRemoved { return offer.status }
-            if phase == .uploading, offer.delivered { return "对方已接收 · 正在归档" }
+            if ticket.upload, phase == .uploading || phase == .committing { return "发送中" }
         }
         if phase == .done && ticket.upload { return archiveRemoved ? "本机副本" : "已归档" }
         return phase.label
@@ -120,8 +136,8 @@ final class TransferJob: Identifiable {
     }
 }
 
-/// The queue is intentionally single-flight. Network cancellation cannot reorder the PUT
-/// header and body, nor cause the next transfer to reuse a channel with an outstanding reply.
+/// One outstanding command per link. A slow cloud copy after a direct receipt must
+/// not block the next invitation, accepted transfer or download.
 @Observable @MainActor
 final class TransferQueue {
     let me: Device
@@ -134,8 +150,11 @@ final class TransferQueue {
     @ObservationIgnored private let api: API
     @ObservationIgnored private let vault: LocalVault
     @ObservationIgnored private let pipe: TransferPipeline
+    @ObservationIgnored private let backupPipe: TransferPipeline?
     @ObservationIgnored private let identity: Identity
     @ObservationIgnored private var runner: Task<Void, Never>?
+    @ObservationIgnored private var backupRunner: Task<Void, Never>?
+    @ObservationIgnored private var backupID: String?
     private(set) var jobs: [TransferJob] = []
     private(set) var staged = [StagedAttachment]()
     private(set) var editing = Set<String>()
@@ -160,6 +179,9 @@ final class TransferQueue {
         files = vault.files
         direct = directFactory.map { DirectFiles(me:me,identity:identity,api:api,store:vault.files,factory:$0) }
         pipe = TransferPipeline(api: api, link: link, store: vault.files, smallFileBytes:smallFileBytes)
+        backupPipe = link.backgroundLink().map {
+            TransferPipeline(api:api,link:$0,store:vault.files,smallFileBytes:smallFileBytes)
+        }
     }
 
     func restore() async throws {
@@ -211,9 +233,11 @@ final class TransferQueue {
             poller?.cancel()
             poller = nil
             if let job = find(current) { job.retryOnForeground = true }
+            if let job = find(backupID) { job.retryOnForeground = true }
             runner?.cancel()
-            let link = pipe.link
-            Task { await link.stop() }
+            backupRunner?.cancel()
+            let link = pipe.link, backup = backupPipe?.link
+            Task { await link.stop(); await backup?.stop() }
         }
     }
 
@@ -327,7 +351,7 @@ final class TransferQueue {
     }
 
     func forward(_ job: TransferJob, to device: Device) async throws {
-        guard job.phase == .done else { throw PaError.invalid("请先下载并校验文件") }
+        guard job.localReady else { throw PaError.invalid("请先下载并校验文件") }
         let item = job.ticket.item
         try await upload(to: device, hint: item.kind) { files, id in
             try files.duplicate(item.attachment, id: id)
@@ -386,11 +410,12 @@ final class TransferQueue {
             direct?.forget(job.id)
             runner?.cancel()
         }
+        else if backupID == job.id { backupRunner?.cancel() }
         else if job.phase == .queued || job.pending { job.phase = .paused }
     }
 
     func resume(_ job: TransferJob) {
-        guard [.paused,.failed].contains(job.phase), !closed, current != job.id else { return }
+        guard [.paused,.failed].contains(job.phase), !closed, current != job.id, backupID != job.id else { return }
         if job.ticket.offered { markPaused(job,false) }
         job.acceptedHere = false
         job.reason = nil
@@ -399,7 +424,7 @@ final class TransferQueue {
     }
 
     func discardLocal(_ job: TransferJob) async throws {
-        guard !job.busy, current != job.id else { throw PaError.invalid("请先暂停传输") }
+        guard !job.busy, current != job.id, backupID != job.id else { throw PaError.invalid("请先暂停传输") }
         guard !job.ticket.upload || job.ticket.offer == nil || job.phase == .done || job.phase == .closed else {
             throw PaError.invalid("请先取消发送或完成归档")
         }
@@ -411,7 +436,21 @@ final class TransferQueue {
     }
 
     private func pump() {
-        guard foreground, !closed, runner == nil, let job = jobs.last(where: { $0.phase == .queued }) else { return }
+        guard foreground, !closed else { return }
+        if backupPipe != nil, backupRunner == nil,
+           let job = jobs.last(where:{ $0.phase == .queued && $0.backgroundCopy && $0.id != current }) {
+            backupID = job.id
+            backupRunner = Task(priority:.utility) { [weak self] in
+                guard let self else { return }
+                await perform(job)
+                backupID = nil
+                backupRunner = nil
+                pump()
+            }
+        }
+        guard runner == nil, let job = jobs.last(where: {
+            $0.phase == .queued && $0.id != backupID && (backupPipe == nil || !$0.backgroundCopy)
+        }) else { return }
         current = job.id
         runner = Task { [weak self] in
             guard let self else { return }
@@ -426,7 +465,7 @@ final class TransferQueue {
         job.directBytes = bytes
     }
     private func progress(_ id: String, _ bytes: Int) {
-        guard current == id, let job = find(id) else { return }
+        guard current == id || backupID == id, let job = find(id) else { return }
         job.done = bytes
         if !job.ticket.upload && job.done == job.ticket.file.size { job.phase = .checking }
     }
@@ -484,7 +523,7 @@ final class TransferQueue {
                 waitForOffer(job,retry:true)
             } else {
                 if ticket.offered { direct?.forget(job.id); markPaused(job,true) }
-                if case PaError.api(409, "quota_exceeded") = error { quotaFull = true }
+                if case PaError.api(409, "quota_exceeded") = error, !job.delivered { quotaFull = true }
                 job.phase = .failed
                 job.reason = friendly(error)
                 failed?(error)
@@ -616,6 +655,12 @@ extension TransferQueue {
                            progress: @escaping TransferPipeline.Progress) async throws {
         var state = initial
         let ticket = job.ticket
+        // Receipt was verified and persisted by update(). Hand the remaining work to
+        // the separate link, rechecking the offer before any reservation or PUT.
+        if job.backgroundCopy, backupPipe != nil, backupID != job.id {
+            job.phase = .queued
+            return
+        }
         if state.canRequestCloud && (state.delivered || !state.peer_online) {
             state = try await requestCloud(job)
         }
@@ -637,24 +682,33 @@ extension TransferQueue {
         if entry.key_id != drive.currentID {
             entry = try drive.seal(drive.open(entry,expected:entry.id))
         }
-        if state.stage != .cloud {
-            job.phase = .uploading
-            do {
-                try await pipe.upload(ticket.file,sender:ticket.sender,to:ticket.recipient,
-                                      kind:ticket.item.kind,progress:progress)
-            } catch PaError.api(409,"quota_exceeded") {
-                let next = try await update(api.fileOffer(job.id),job:job)
-                if next.directNow { try direct?.provide(ticket.file,offer:next) }
-                waitForOffer(job)
-                return
+        let clock = ArchiveTiming()
+        clock.trace("archive_start")
+        do {
+            if state.stage != .cloud {
+                job.phase = .uploading
+                let target = backupID == job.id ? (backupPipe ?? pipe) : pipe
+                try await target.upload(ticket.file,sender:ticket.sender,to:ticket.recipient,
+                                        kind:ticket.item.kind,progress:progress)
+                state = try await update(api.fileOffer(job.id),job:job)
             }
-            state = try await update(api.fileOffer(job.id),job:job)
+            if state.terminal { return }
+            guard state.stage == .cloud else { throw PaError.mismatch }
+            job.phase = .committing
+            try await drive.publish(entry,api:api)
+            try await complete(job)
+            clock.trace("archive_done")
+        } catch PaError.api(409,"quota_exceeded") {
+            let next = try await update(api.fileOffer(job.id),job:job)
+            if next.directNow { try direct?.provide(ticket.file,offer:next) }
+            clock.trace("archive_retry")
+            waitForOffer(job)
+        } catch {
+            if !Task.isCancelled && !(error is CancellationError) {
+                clock.trace(Self.retryable(error) ? "archive_retry" : "archive_error")
+            }
+            throw error
         }
-        if state.terminal { return }
-        guard state.stage == .cloud else { throw PaError.mismatch }
-        job.phase = .committing
-        try await drive.publish(entry,api:api)
-        try await complete(job)
     }
 
     private func receiveOffer(_ job: TransferJob, _ initial: FileOffer,
@@ -743,7 +797,7 @@ extension TransferQueue {
     }
 
     func sendNow(_ job: TransferJob) async throws {
-        guard job.ticket.upload, job.ticket.offer?.canRequestCloud == true, job.pending else {
+        guard job.ticket.upload, !job.delivered, job.ticket.offer?.canRequestCloud == true, job.pending else {
             throw PaError.noAccess
         }
         let state = try await requestCloud(job)
@@ -753,7 +807,7 @@ extension TransferQueue {
 
     func stopOffer(_ value: FileOffer) async throws {
         let sending = value.from == me.id
-        guard foreground, !closed, sending || value.to == me.id,
+        guard foreground, !closed, !value.delivered, sending || value.to == me.id,
               value.canDecline || (sending && value.stage == .cloudRequested) else { throw PaError.noAccess }
         let job = find(value.id)
         if let job {
@@ -773,6 +827,7 @@ extension TransferQueue {
         direct?.forget(state.id)
         guard let job else { return }
         if current == job.id { runner?.cancel() }
+        if backupID == job.id { backupRunner?.cancel() }
         job.ticket.offer = state
         job.ticket.offerPaused = true
         job.retryOnForeground = false
@@ -811,6 +866,13 @@ extension TransferQueue {
             job.ticket.offer = state
             try await vault.save(job.ticket,.transfers,job.id)
         } else if job.pending {
+            if job.ticket.upload && state.delivered {
+                // A receipt can arrive while the interactive link is downloading something
+                // else. Persist it now so even a lost follow-up GET cannot undo delivery.
+                job.ticket.offer = state
+                try await vault.save(job.ticket,.transfers,job.id)
+                guard job.pending, foreground, !closed else { return }
+            }
             job.phase = .queued
             pump()
         }

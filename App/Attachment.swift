@@ -85,9 +85,9 @@ struct OfferButtons: View {
     private var sending: Bool { queue.me.id == value.from }
     private var job: TransferJob? { queue.find(value.id) }
     private var receive: Bool { file?.canReceive(queue) == true }
-    private var sendNow: Bool { sending && job?.pending == true && value.canRequestCloud }
+    private var sendNow: Bool { sending && !value.delivered && job?.pending == true && value.canRequestCloud }
     private var canStop: Bool {
-        if sending { return value.canDecline || value.stage == .cloudRequested }
+        if sending { return !value.delivered && (value.canDecline || value.stage == .cloudRequested) }
         return value.to == queue.me.id && value.canDecline
     }
     var body: some View {
@@ -144,7 +144,7 @@ struct FileCard: View {
     @Environment(\.dynamicTypeSize) private var textSize
     var body: some View {
         let job = desk.queue.find(item.id)
-        let status = job?.label ?? offer?.label(for:desk.me.id) ?? "已归档"
+        let status = job?.label ?? offer?.label(for:desk.me.id) ?? "可下载"
         HStack(spacing: 8) {
             if !thumbnailCaption && textSize < .xxLarge {
                 if style.layout == 1 { Capsule().fill(style.accent).frame(width:4) }
@@ -155,12 +155,12 @@ struct FileCard: View {
                     .lineLimit(thumbnailCaption ? 2 : 3).truncationMode(.middle)
                 Text(verbatim:"\(sizeText(item.attachment.size)) · \(status)")
                     .font(thumbnailCaption ? .footnote : .subheadline).lineLimit(2)
-                if let job, job.phase.active {
+                if let job, job.showsProgress {
                     ProgressView(value:Double(job.done),total:Double(max(1,job.ticket.file.size)))
                 }
             }.frame(maxWidth:.infinity,alignment:.leading)
             if !thumbnailCaption {
-                Image(systemName: job?.phase == .done ? "checkmark.circle" :
+                Image(systemName: job?.localReady == true ? "checkmark.circle" :
                         (offer?.terminal == true ? "minus.circle" : "arrow.down.circle"))
             }
         }
@@ -177,7 +177,7 @@ struct TaskControls: View {
                                                   : AnyLayout(HStackLayout(spacing:8))
         VStack(alignment:.leading,spacing:8) {
             layout {
-                Text(job.label).frame(maxWidth:.infinity,alignment:.leading)
+                Text(job.backgroundCopy ? job.backupLabel : job.label).frame(maxWidth:.infinity,alignment:.leading)
                 if job.busy {
                     Button("暂停") { queue.pause(job) }.buttonStyle(.bordered).fixedSize()
                 } else if job.phase == .paused || job.phase == .failed {
@@ -425,7 +425,7 @@ struct AttachmentView: View {
                         }
                     }
                     if let job {
-                        if job.phase != .done { TaskControls(queue:desk.queue,job:job) }
+                        if job.phase != .done && !job.backgroundCopy { TaskControls(queue:desk.queue,job:job) }
                         if !job.ticket.upload && job.directBytes > 0 {
                             LabeledContent("本次设备直传",value:sizeText(job.directBytes))
                         }
@@ -442,18 +442,18 @@ struct AttachmentView: View {
                         }
                     }
                 }.listRowBackground(style.panel)
-                if let job, job.phase == .done || file.item.localPhoto(in:desk.queue) {
+                if let job, job.localReady || file.item.localPhoto(in:desk.queue) {
                     Section {
                         if file.canPreview {
                             Button(file.item.kind == .voice ? "播放语音" : "打开预览",systemImage:"eye") { open(preview:true) }
                         }
-                        if job.phase == .done {
+                        if job.localReady {
                             Button("存储到「文件」",systemImage:"square.and.arrow.down") { open(preview:false) }
                             Button("转发到设备",systemImage:"arrowshape.turn.up.right") { forward = true }
                         }
                     }.listRowBackground(style.panel)
                 }
-                if let job, !job.busy {
+                if let job, !job.busy, !job.backgroundCopy {
                     Section {
                         Button(job.phase == .done ? "删除本机副本" : "丢弃本机任务",role:.destructive) { discard = true }
                     }.listRowBackground(style.panel)

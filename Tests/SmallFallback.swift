@@ -4,7 +4,7 @@ private struct BlockedRTC: ArchiveTransport {
     let error: PaError
     var duringOpen = true
     var suspend = false
-    func exchange(_ request:ArchiveRequest,packet:Data?,expected:Int) async throws -> Data {
+    func exchange(_ request:ArchiveRequest,packet:Data?,expected:Int,fastFallback:Bool) async throws -> Data {
         if suspend { try await Task.sleep(for:.seconds(10)) }
         if duringOpen, let reason = ArchiveUnavailable(error) { throw reason }
         throw error
@@ -46,6 +46,20 @@ private actor SmallFixture: ControlTransport, SmallFileTransport {
 }
 
 func testSmallFallback(_ root: URL) async throws {
+    try await openArchiveChannel(fastFallback:true) {}
+    do {
+        try await openArchiveChannel(fastFallback:true,budget:.milliseconds(15)) {
+            try await Task.sleep(for:.seconds(1))
+        }
+        throw CheckFailure(line:#line)
+    } catch PaError.timedOut {}
+    try await openArchiveChannel(fastFallback:false,budget:.milliseconds(1)) {
+        try await Task.sleep(for:.milliseconds(8))
+    }
+    do {
+        try await openArchiveChannel(fastFallback:true) { throw PaError.noAccess }
+        throw CheckFailure(line:#line)
+    } catch PaError.noAccess {}
     let owner = Wire.id(), size = SmallFallback.maxBytes
     let source = try ArchiveStore(base:root.appendingPathComponent("fallback-source"))
     let target = try ArchiveStore(base:root.appendingPathComponent("fallback-target"))

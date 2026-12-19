@@ -6,7 +6,7 @@ private final class ComposerFixture: ControlTransport, ArchiveTransport {
     init(_ roster: [Device]) { self.roster = roster }
     var uploadAttempts = 0
     var unexpected = false
-    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int) async throws -> Data {
+    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int, fastFallback: Bool) async throws -> Data {
         unexpected = true
         throw PaError.mismatch
     }

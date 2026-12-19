@@ -71,6 +71,7 @@ final class Desk {
     let identity: Identity
     let vault: LocalVault
     let queue: TransferQueue
+    let diagnostics = DiagnosticMode()
     let historySync: HistorySync
     let historyDirect: DirectHistory?
     private(set) var peers: [String: Device] = [:]
@@ -242,6 +243,7 @@ final class Desk {
     }
 
     func pause() {
+        diagnostics.stop()
         foreground = false
         polling?.cancel()
         polling = nil

@@ -5,6 +5,7 @@ struct Home: View {
     let desk: Desk
     @Environment(Access.self) private var access
     @Environment(\.scenePhase) private var phase
+    @Environment(\.deskStyle) private var style
     @State private var tab = Page.conversations
     @State private var inbox: ImportBatch?
     @State private var inboxCount = 0
@@ -15,18 +16,43 @@ struct Home: View {
         @Bindable var desk = desk
         TabView(selection: $tab) {
             Conversations(desk: desk, inboxCount: inboxCount) { readInbox(open: true) }
+                .safeAreaInset(edge: .bottom) { if style.floatingTab && desk.selectedPeer == nil { Color.clear.frame(height: 76) } }
+                .toolbar(style.floatingTab ? .hidden : .visible, for: .tabBar)
                 .tabItem { Label("会话",systemImage:"bubble.left.and.bubble.right") }
                 .badge(desk.threads.reduce(0) { $0 + max(0,$1.unread) })
                 .tag(Page.conversations)
-            NavigationStack { DriveView(desk: desk) }
+            NavigationStack {
+                DriveView(desk: desk)
+                    .safeAreaInset(edge: .bottom) { if style.floatingTab { Color.clear.frame(height: 76) } }
+            }
+                .toolbar(style.floatingTab ? .hidden : .visible, for: .tabBar)
                 .tabItem { Label("云盘",systemImage:"externaldrive") }.tag(Page.drive)
-            NavigationStack { TransfersView(desk: desk) }
+            NavigationStack {
+                TransfersView(desk: desk)
+                    .safeAreaInset(edge: .bottom) { if style.floatingTab { Color.clear.frame(height: 76) } }
+            }
+                .toolbar(style.floatingTab ? .hidden : .visible, for: .tabBar)
                 .tabItem { Label("传输",systemImage:"arrow.up.arrow.down") }
-                .badge(desk.queue.jobs.filter { $0.busy || $0.phase == .failed }.count)
+                .badge(desk.queue.jobs.filter(\.attention).count)
                 .tag(Page.tasks)
-            NavigationStack { AccountView(desk: desk) }
+            NavigationStack {
+                AccountView(desk: desk)
+                    .safeAreaInset(edge: .bottom) { if style.floatingTab { Color.clear.frame(height: 76) } }
+            }
+                .toolbar(style.floatingTab ? .hidden : .visible, for: .tabBar)
                 .tabItem { Label("我的",systemImage:"person.crop.circle") }
                 .badge(desk.approvals.count).tag(Page.account)
+        }
+        .overlay(alignment: .bottom) {
+            if style.floatingTab {
+                FloatingTabBar(
+                    selection: $tab,
+                    hidden: desk.selectedPeer != nil,
+                    unread: desk.threads.reduce(0) { $0 + max(0, $1.unread) },
+                    activeJobs: desk.queue.jobs.filter(\.attention).count,
+                    approvals: desk.approvals.count
+                )
+            }
         }
         .sheet(item: $inbox, onDismiss: { readInbox(open: false) }) { batch in
             ConfirmImport(desk: desk, batch: batch, target: .choose)
@@ -86,11 +112,11 @@ private struct Conversations: View {
         NavigationStack {
             List {
                 if let status = desk.status {
-                    StatusLine(message: status) { Task { await desk.refresh() } }.listRowBackground(style.panel)
+                    StatusLine(message: status) { Task { await desk.refresh() } }.listRowBackground(style.card)
                 }
                 if inboxCount > 0 {
                     Button(action: showInbox) { Label("待分享 · \(inboxCount)", systemImage:"square.and.arrow.down") }
-                        .frame(minHeight:44).listRowBackground(style.panel)
+                        .frame(minHeight:44).listRowBackground(style.card)
                 }
                 if !desk.ready && desk.status == nil { ProgressView().frame(maxWidth:.infinity) }
                 if desk.ready && all.isEmpty {
@@ -129,7 +155,7 @@ private struct Conversations: View {
                     }
                 }
             }
-            .listStyle(.insetGrouped).page(style)
+            .listStyle(.insetGrouped).page(style, clear: true)
             .navigationTitle("PaDesk")
             .searchable(text: $query, prompt:"设备、好友或备注")
             .refreshable { await desk.refresh() }
@@ -199,7 +225,7 @@ private struct Conversations: View {
                     Image(systemName:"ellipsis.circle").font(.system(size:20)).iconButton("管理好友 \(identity)")
                 }.buttonStyle(.borderless).accessibilityIdentifier("manageFriend_\(owner)")
             }.foregroundStyle(style.accent)
-        }.listRowBackground(style.paper)
+        }.listRowBackground(style.cardHi)
     }
 
     private func friendAvatar(unread: Int, online: Bool) -> some View {
@@ -293,7 +319,7 @@ private struct Conversations: View {
                 if nested { Button("管理好友", systemImage:"person") { managing = device } }
             } label: { Image(systemName:"ellipsis").iconButton("\(name)的会话操作") }
             .buttonStyle(.borderless)
-        }.listRowBackground(style.panel)
+        }.listRowBackground(style.card)
     }
 }
 
@@ -314,7 +340,7 @@ struct AccountView: View {
                         Text(verbatim:"@\(desk.user.username)").font(.title2.bold())
                         Text(desk.user.role == "owner" ? "管理员" : "成员").foregroundStyle(style.muted)
                     }
-                }.listRowBackground(style.panel)
+                }.listRowBackground(style.card)
             }
             if !desk.approvals.isEmpty {
                 Section("待批准") { ForEach(desk.approvals) { deviceRow($0) } }
@@ -323,18 +349,21 @@ struct AccountView: View {
             Section {
                 Button { invite = true } label: { Label("邀请与好友",systemImage:"person.badge.plus") }
                 NavigationLink { StorageView(desk: desk) } label: { Label("存储管理",systemImage:"internaldrive") }
+                NavigationLink { DiagnosticsView(desk:desk) } label: {
+                    Label(desk.diagnostics.destination == nil ? "远程联调" : "远程联调 · 回传中", systemImage:"waveform.path.ecg")
+                }
                 if desk.user.history_sync == 1 {
                     NavigationLink { SecurityView(desk: desk) } label: { Label("账号安全",systemImage:"lock.shield") }
                 }
-                NavigationLink { AppearanceView() } label: { Label("外观",systemImage:"paintpalette") }
+                NavigationLink { AppearanceView() } label: { Label("外观工坊",systemImage:"paintpalette") }
                 NavigationLink { ServicesView(desk:desk) } label: { Label("家庭服务",systemImage:"house") }
                 NavigationLink { About() } label: { Label("关于 PaDesk",systemImage:"info.circle") }
-            }.listRowBackground(style.panel)
+            }.listRowBackground(style.card)
             Section {
                 Button("退出登录", role:.destructive) { logout = true }.frame(minHeight:44)
-            }.listRowBackground(style.panel)
+            }.listRowBackground(style.card)
         }
-        .page(style).navigationTitle("我的").refreshable { await desk.refresh() }
+        .page(style, clear: true).navigationTitle("我的").refreshable { await desk.refresh() }
         .toolbar { ToolbarItem(placement:.topBarTrailing) {
             Help("账号与设备","每台新设备都要独立批准。请在两台设备上核对完整指纹。退出仅清除此登录会话，本机设备密钥会保留用于下次登录。")
         }}
@@ -354,6 +383,6 @@ struct AccountView: View {
                 if device.id == desk.me.id { Text("本机").foregroundStyle(style.muted) }
                 Image(systemName:"chevron.right").foregroundStyle(style.muted)
             }
-        }.listRowBackground(style.panel)
+        }.listRowBackground(style.card)
     }
 }

@@ -4,12 +4,33 @@ import Foundation
 // authorizes every offer, ticket, session, encrypted archive and file grant.
 private enum OfferCase: String, CaseIterable {
     case direct, immediate, declined, cancelled, empty, forged, interrupted, restart, overQuota
-    case offline, multiple, denied, queueLarge
+    case offline, multiple, denied, queueLarge, backgroundTimeout, backgroundSmall
 }
 
 private struct BlockedOfferPath: ArchiveTransport {
-    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int) async throws -> Data {
+    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int, fastFallback: Bool) async throws -> Data {
         throw ArchiveUnavailable(PaError.disconnected)!
+    }
+}
+
+private actor StalledCopy: ArchiveTransport {
+    var began = false
+    var released = false
+    func release() { released = true }
+    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int, fastFallback: Bool) async throws -> Data {
+        began = true
+        guard !fastFallback, request.op == "PUT" else { throw PaError.mismatch }
+        while !released { try await Task.sleep(for:.milliseconds(10)) }
+        throw ArchiveUnavailable(PaError.timedOut)!
+    }
+}
+
+/// Throw if the foreground link is used after a confirmed direct receipt.
+private struct IsolatedCopyPath: ArchiveTransport {
+    let secondary: any ArchiveTransport
+    func backgroundLink() -> (any ArchiveTransport)? { secondary }
+    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int, fastFallback: Bool) async throws -> Data {
+        throw PaError.mismatch
     }
 }
 
@@ -25,8 +46,14 @@ func offerIntegration(_ root: URL, pipe: TestHarness, sender: Account, key: Iden
         let (up,down) = TestPipe.pair(mode == .forged ? .forged : (mode == .interrupted ? .interrupted : .normal))
         let source = try LocalVault(root:temp,me:a,identity:key)
         let target = try LocalVault(root:temp,me:b,identity:otherKey)
+        let stalled = StalledCopy()
         func makeSender(block: Bool = false) -> TransferQueue {
-            let link: any ArchiveTransport = block ? BlockedOfferPath() : archive
+            let link: any ArchiveTransport
+            switch mode {
+            case .backgroundTimeout: link = IsolatedCopyPath(secondary:stalled)
+            case .backgroundSmall: link = IsolatedCopyPath(secondary:BlockedOfferPath())
+            default: link = block ? BlockedOfferPath() : archive
+            }
             let queue = TransferQueue(me:a,identity:key,api:api,vault:source,link:link,directFactory:{ requester in
                 guard !requester else { throw PaError.mismatch }
                 return up
@@ -62,7 +89,8 @@ func offerIntegration(_ root: URL, pipe: TestHarness, sender: Account, key: Iden
         switch mode {
         case .empty: size = 0
         case .overQuota: size = 1_000_001
-        case .queueLarge: size = SmallFallback.maxBytes + 1
+        case .queueLarge, .backgroundTimeout: size = SmallFallback.maxBytes + 1
+        case .backgroundSmall: size = SmallFallback.maxBytes
         case .multiple: size = Wire.chunk + 1
         default: size = 50_000
         }
@@ -72,6 +100,7 @@ func offerIntegration(_ root: URL, pipe: TestHarness, sender: Account, key: Iden
         let initial = try await api.library()
         let sends = await pipe.sends
         let oldSignals = await pipe.signals
+        let oldFallback = await pipe.fallbackCalls
         if mode == .restart { await pipe.loseNextOfferAck() }
         try await send.stage(for:b) { store,id in try store.prepare(source:url,id:id) }
         try expect(send.jobs.isEmpty && send.drafts(for:b).count == 1)
@@ -192,6 +221,7 @@ func offerIntegration(_ root: URL, pipe: TestHarness, sender: Account, key: Iden
             try await Task.sleep(for:.milliseconds(35))
             try await pump(true)
             try await pump(false)
+            if mode == .backgroundTimeout, await stalled.began, read.phase == .done { break }
             if read.phase == .failed || task.phase == .failed || (!read.busy && !task.busy) { break }
         }
         let reads = await incoming.gets, writes = await archive.puts
@@ -205,7 +235,31 @@ func offerIntegration(_ root: URL, pipe: TestHarness, sender: Account, key: Iden
             try await receive.stopOffer(state)
             continue
         }
+        if mode == .backgroundTimeout {
+            let started = await stalled.began
+            try expect(started && read.phase == .done && state.delivered && state.accepted)
+            try target.files.verify(plain)
+            try expect(task.backgroundCopy && !task.attention && !task.showsProgress && task.localReady)
+            try expect(send.current == nil && task.label == "对方已接收")
+            // A following message must reach the other endpoint before the backup is released.
+            try await send.upload(to:b) { store,id in try store.prepare(source:url,id:id) }
+            guard let next = send.jobs.first, next.id != task.id else { throw CheckFailure(line:#line) }
+            try await waitOffer { next.pending && send.current == nil }
+            guard let nextState = next.ticket.offer else { throw CheckFailure(line:#line) }
+            try expect(nextState.stage == .waiting)
+            try await send.stopOffer(nextState)
+            await stalled.release()
+            try await waitOffer { task.phase == .retrying }
+            let charged = await pipe.fallbackCalls
+            try expect(charged == oldFallback && task.reason != nil && task.label == "对方已接收")
+            try expect(!task.attention && task.backgroundCopy)
+            send.pause(task)
+            try expect(task.phase == .paused && task.localReady && task.label == "对方已接收")
+            try await api.remove(id)
+            continue
+        }
         try expect(read.phase == .done && task.phase == .done && state.accepted && state.delivered)
+        try expect(task.label == "对方已接收" && !task.backgroundCopy && !task.attention)
         try target.files.verify(plain)
         let saved = try target.files.export(plain)
         try expect(try Data(contentsOf:saved) == bytes)
@@ -223,7 +277,10 @@ func offerIntegration(_ root: URL, pipe: TestHarness, sender: Account, key: Iden
             try expect(summary.reserved_bytes == initial.reserved_bytes && summary.used_bytes == initial.used_bytes)
             try await adjust(sender.user.quota_bytes,from:1_000_000,reset:true)
         } else {
-            try expect(state.stage == .cloud && writes == plain.chunks)
+            let calls = await pipe.fallbackCalls
+            let offlineCopy = mode == .backgroundSmall
+            try expect(state.stage == .cloud && writes == (offlineCopy ? 0 : plain.chunks))
+            if offlineCopy { try expect(calls == oldFallback+1) }
             let entry = try await api.driveEntry(id)
             try expect(try drive.open(entry,expected:id) == task.ticket.item)
             try await api.remove(id)

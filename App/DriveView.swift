@@ -59,7 +59,7 @@ struct DriveView: View {
                     NavigationLink { StorageView(desk:desk,cloud:true) } label: {
                         Label("存储管理",systemImage:"internaldrive")
                     }
-                }.listRowBackground(style.panel)
+                }.listRowBackground(style.card)
             }
             if let issue = desk.cloudIssue { StatusLine(message:issue) { Task { await desk.refresh() } } }
             if let notice = model.notice { Text(verbatim:notice).foregroundStyle(style.warning) }
@@ -88,9 +88,9 @@ struct DriveView: View {
                 } else if model.rows.isEmpty && query.isEmpty {
                     ContentUnavailableView("暂无归档",systemImage:"externaldrive")
                 }
-            }.listRowBackground(style.panel)
+            }.listRowBackground(style.card)
         }
-        .page(style)
+        .page(style, clear: true)
         .navigationTitle("云盘").navigationBarTitleDisplayMode(.inline)
         .searchable(text:$query,isPresented:$searching,prompt:"搜索已解密文件")
         .scrollDismissesKeyboard(.immediately)
@@ -261,7 +261,8 @@ struct TransfersView: View {
     let desk: Desk
     @Environment(\.deskStyle) private var style
     @State private var selected: TransferJob?
-    private var active: [TransferJob] { desk.queue.jobs.filter { $0.phase != .done } }
+    private var active: [TransferJob] { desk.queue.jobs.filter { $0.phase != .done && !$0.backgroundCopy } }
+    private var backups: [TransferJob] { desk.queue.jobs.filter(\.backgroundCopy) }
     private var complete: [TransferJob] { desk.queue.jobs.filter { $0.phase == .done } }
     var body: some View {
         List {
@@ -269,12 +270,19 @@ struct TransfersView: View {
             if !active.isEmpty {
                 Section("进行中") { ForEach(active) { task($0) } }
             }
+            if !backups.isEmpty {
+                Section {
+                    DisclosureGroup("后台云端副本 · \(backups.count)") {
+                        ForEach(backups) { task($0) }
+                    }
+                }
+            }
             if !complete.isEmpty {
                 Section("本机副本") { ForEach(complete) { task($0) } }
             }
             if desk.queue.jobs.isEmpty { ContentUnavailableView("暂无传输",systemImage:"arrow.up.arrow.down") }
         }
-        .page(style).navigationTitle("传输")
+        .page(style, clear: true).navigationTitle("传输")
         .toolbar { ToolbarItem(placement:.topBarTrailing) {
             Help("传输",desk.queue.transferOffers
                 ? "保持前台。对方离线或直连失败时自动改走加密云端。双方在线时可点「立即发送」提前归档。对方仍需点接收。重启后请手动继续接收和已暂停的任务。"
@@ -297,7 +305,7 @@ struct TransfersView: View {
                 }
             }.buttonStyle(.plain)
             if job.phase != .done { TaskControls(queue:desk.queue,job:job) }
-        }.listRowBackground(style.panel)
+        }.listRowBackground(style.card)
     }
 }
 

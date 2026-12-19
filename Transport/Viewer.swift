@@ -61,6 +61,10 @@ final class Viewer: Identifiable {
     @ObservationIgnored private var lastIDR = 0
     @ObservationIgnored private var homeTime = 0
     @ObservationIgnored private var homePackets: HomePackets?
+    @ObservationIgnored private var homeRequested = false
+    @ObservationIgnored private var homeFailure = ""
+    @ObservationIgnored private var turnUntil = 0
+    @ObservationIgnored private let began = monotonicMS()
     @ObservationIgnored private var interruption = 0
     @ObservationIgnored private var lastVerified = monotonicMS()
     @ObservationIgnored private var lastCounters = VideoCounters()
@@ -69,6 +73,9 @@ final class Viewer: Identifiable {
     private(set) var bufferedMS = 0
     private(set) var dropped = 0
     private(set) var viaHome = false
+    private(set) var viaTURN = false
+    private(set) var turnSeconds = 0
+    var routeTitle: String { viaTURN ? "Cloudflare TURN" : (viaHome ? "PaCore 交互" : "P2P 直连") }
     private(set) var recovering = false
     private(set) var connectingHint = "正在直连"
     private(set) var directFailure = ""
@@ -101,8 +108,13 @@ final class Viewer: Identifiable {
         handshake = try RemoteHandshake(me: desk.me, peer: peer, control: control,video:RTCLine.supportsVideo)
     }
 
+    private func trace(_ step: String) {
+        RemoteTrace.sink?(step,max(0,monotonicMS() - began))
+    }
+
     func start() {
         guard timer == nil, stage == .requesting else { return }
+        trace("remote_start")
         negotiation = Task { [weak self] in
             guard let self else { return }
             do {
@@ -172,6 +184,7 @@ final class Viewer: Identifiable {
             guard let signal = try handshake.receive(envelope, event: event, identity: desk.identity) else { return }
             switch signal.t {
             case "accept":
+                trace("remote_accept")
                 granted = handshake.granted
                 stage = .connecting
                 deadline = monotonicMS() + 35_000
@@ -185,12 +198,21 @@ final class Viewer: Identifiable {
                         let sdp = try await link.offer(trickle:handshake.trickle)
                         try Task.checkCancellation()
                         guard stage == .connecting, line === link else { return }
+                        trace("remote_offer")
                         try await send(handshake.offer(sdp))
                         if handshake.trickle && line === link && stage == .connecting { startTrickle(link) }
-                    } catch { if !Task.isCancelled { stop(friendly(error)) } }
+                    } catch {
+                        if !Task.isCancelled && stage == .connecting && !viaHome && !viaTURN {
+                            if let issue = error as? PaError, issue == .disconnected || issue == .timedOut {
+                                tryHome()
+                            } else { stop(friendly(error)) }
+                        }
+                    }
                 }
-            case "answer":
-                guard let sdp = signal.sdp, let link = line else { throw PaError.mismatch }
+            case "answer", "turn-answer":
+                guard (signal.t == "turn-answer") == viaTURN, let sdp = signal.sdp, let link = line
+                else { throw PaError.mismatch }
+                trace(viaTURN ? "remote_turn_answer" : "remote_answer")
                 if homeTime > 0 { homeTime = min(homeTime,monotonicMS()+7_000) }
                 negotiation = Task { [weak self] in
                     guard let self else { return }
@@ -201,13 +223,17 @@ final class Viewer: Identifiable {
                         try handshake.activate()
                         homeTime = 0
                         stage = .active
+                        trace("remote_active")
                         lastStats = monotonicMS()
                         lastReceived = lastStats
                         if handshake.video { attachVideo(link) }
                         listen(link)
                     } catch {
                         if !Task.isCancelled && line === link && stage == .connecting {
-                            if let issue = error as? PaError, issue == .disconnected || issue == .timedOut {
+                            if viaTURN {
+                                trace("remote_turn_fail")
+                                stop(homeFailure + " TURN 连接未建立。")
+                            } else if let issue = error as? PaError, issue == .disconnected || issue == .timedOut {
                                 tryHome()
                             } else { stop(friendly(error)) }
                         }
@@ -218,14 +244,15 @@ final class Viewer: Identifiable {
                     try line?.receiveICE(ICEBatch(values:values,complete:complete))
                 }
             case "reject": stop("主机已拒绝", notify: false)
-            case "end": stop("主机已结束共享", notify: false)
+            case "end": hostEnded(signal.reason)
             default: break
             }
         } catch { if !Task.isCancelled { stop(friendly(error)) } }
     }
 
     private func tryHome() {
-        guard !viaHome && stage == .connecting else { return }
+        guard !viaHome && !viaTURN && stage == .connecting else { return }
+        trace("remote_direct_fail")
         directFailure = line?.failureHint ?? "双方未建立直连"
         guard handshake.homeGrant != nil else {
             stop(directFailure + "。主机未启用 PaCore 交互模式，请更新 Windows 端或切换网络后重试。")
@@ -237,7 +264,9 @@ final class Viewer: Identifiable {
         line?.close()
         line = nil
         viaHome = true
+        trace("remote_home")
         connectingHint = "正在连接家中 PaCore"
+        homeFailure = "未能通知电脑切换至 PaCore。"
         deadline = monotonicMS() + 25_000
         negotiation = Task { [weak self] in
             guard let self else { return }
@@ -246,29 +275,107 @@ final class Viewer: Identifiable {
                 try await send(signal)
                 try Task.checkCancellation()
                 guard stage == .connecting else { return }
+                homeRequested = true
+                homeFailure = "家中 PaCore 网桥未响应。"
                 struct Support: Decodable { let remote_home: Int? }
                 let support: Support = try await desk.api.call("GET","/rtc/health")
+                try Task.checkCancellation()
                 guard support.remote_home == 1 else {
-                    stop("直连失败，家中的 PaCore 尚未升级交互通道。")
+                    tryTURN("家中的 PaCore 尚未升级交互通道。")
                     return
                 }
-                try Task.checkCancellation()
                 let link = try RTCLine(remote:false,home:true)
                 line = link
-                try await link.connectHome(desk.api)
+                try await link.connectBridge(desk.api) { [weak self] progress in
+                    await self?.bridgeStage(progress)
+                }
                 try Task.checkCancellation()
                 guard line === link, stage == .connecting else { return }
+                trace("remote_home_ready")
                 connectingHint = "等待电脑连接 PaCore"
+                homeFailure = "手机已连到 PaCore，未等到电脑完成会合。"
                 homePackets = HomePackets(route)
                 try link.send(route.hello(),on:.home)
                 readHome(link,route)
             } catch {
                 if !Task.isCancelled && stage != .ended {
                     if (error as? PaError)?.permanent == true { stop(friendly(error)) }
-                    else { stop("手机无法直连家中 PaCore，请切换网络后重试。") }
+                    else { tryTURN(homeFailure) }
                 }
             }
         }
+    }
+
+    private func bridgeStage(_ progress: BridgeICE.Stage) {
+        guard viaHome, stage == .connecting else { return }
+        switch progress {
+        case .offer:
+            trace("remote_home_offer")
+            homeFailure = "手机未能与 PaCore 建立数据通道。"
+        case .ice:
+            trace("remote_home_ice")
+        case .iceFailed:
+            trace("remote_home_ice_fail")
+            homeFailure = "手机向 PaCore 补交连接地址失败。"
+        }
+    }
+
+    private func tryTURN(_ failure: String) {
+        guard stage == .connecting, viaHome, !viaTURN else { return }
+        trace("remote_home_fail")
+        guard homeRequested, handshake.turnGrant != nil else { stop(failure); return }
+        homeFailure = failure
+        viaHome = false
+        viaTURN = true
+        trace("remote_turn")
+        negotiation?.cancel()
+        reader?.cancel()
+        line?.close()
+        line = nil
+        homePackets = nil
+        deadline = monotonicMS() + 20_000
+        connectingHint = "正在申请 TURN 中转"
+        negotiation = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let lease = try await handshake.relayCredentials(desk.api)
+                try Task.checkCancellation()
+                guard stage == .connecting, viaTURN else { return }
+                turnSeconds = try lease.lifetime()
+                turnUntil = monotonicMS() + turnSeconds * 1000
+                connectingHint = "正在连接 Cloudflare TURN"
+                let link = try RTCLine(remote:true,turn:lease)
+                line = link
+                let sdp = try await link.offer()
+                try Task.checkCancellation()
+                guard line === link, stage == .connecting else { return }
+                guard monotonicMS() < turnUntil else { turnExpired(); return }
+                let offer = try handshake.selectTURN(sdp)
+                trace("remote_turn_offer")
+                deadline = monotonicMS() + 25_000
+                try await send(offer)
+            } catch {
+                guard !Task.isCancelled, stage == .connecting else { return }
+                if turnUntil == 0 {
+                    trace("remote_turn_disabled")
+                    stop(failure + " 本次无法使用免费 TURN 中转。")
+                } else {
+                    trace("remote_turn_fail")
+                    stop(failure + " TURN 连接未建立。")
+                }
+            }
+        }
+    }
+
+    private func turnExpired() {
+        trace("remote_turn_expired")
+        stop("本次 TURN 中转已达到使用上限。")
+    }
+    private func hostEnded(_ cause: String?) {
+        if viaTURN && cause == "turn_limit" {
+            trace("remote_turn_expired")
+            stop("本次 TURN 中转已达到使用上限。",notify:false)
+        } else { stop("主机已结束共享",notify:false) }
     }
 
     private func proveHome(_ link: RTCLine) throws {
@@ -282,6 +389,7 @@ final class Viewer: Identifiable {
         guard line === link, stage == .connecting, viaHome else { throw PaError.mismatch }
         try handshake.activate()
         stage = .active
+        trace("remote_active")
         lastStats = monotonicMS()
         lastReceived = lastStats
     }
@@ -318,7 +426,10 @@ final class Viewer: Identifiable {
                 if !Task.isCancelled { await self?.stop("交互数据验证失败，会话已停止。") }
                 return
             } catch { /* closed or cancelled */ }
-            if !Task.isCancelled { await self?.stop(active ? "PaCore 交互连接已中断。" : "未能与电脑在 PaCore 会合，请检查两端网络后重试。") }
+            if !Task.isCancelled {
+                if active { await self?.stop("PaCore 交互连接已中断。") }
+                else { await self?.tryTURN("手机已连到 PaCore，未能与电脑会合。") }
+            }
         }
     }
 
@@ -356,7 +467,7 @@ final class Viewer: Identifiable {
         dimensions = .zero
     }
     func fallback(notify: Bool) {
-        guard stage == .active, !viaHome else { return }
+        guard stage == .active, !viaHome, !viaTURN else { return }
         releaseFocus()
         detachVideo()
         if notify { command(["t":"fallback","format":"jpeg-v1"]) }
@@ -397,7 +508,7 @@ final class Viewer: Identifiable {
         command(["t":"frame", "n":number])
     }
     private func control(_ packet: Data) throws {
-        struct Control: Decodable { let t: String; let n: Int?; let format: String? }
+        struct Control: Decodable { let t: String; let n: Int?; let format: String?; let reason: String? }
         let event = try Wire.decode(Control.self, packet)
         switch event.t {
         case "ping":
@@ -408,7 +519,7 @@ final class Viewer: Identifiable {
             guard let n = event.n, n == lastPing else { return }
             lastReceived = monotonicMS()
             rtt = max(1, lastReceived - n)
-        case "end": stop("主机已停止共享", notify: false)
+        case "end": hostEnded(event.reason)
         case "fallback": if event.format == "jpeg-v1" && video != nil { fallback(notify:false) }
         default: break
         }
@@ -433,6 +544,10 @@ final class Viewer: Identifiable {
     }
     private func tick() {
         let now = monotonicMS()
+        if viaTURN && turnUntil > 0 {
+            if now >= turnUntil { turnExpired(); return }
+            turnSeconds = (turnUntil - now + 999) / 1000
+        }
         if stage != .ended && now - lastVerified > 13_000 {
             stop("无法继续验证设备授权，请检查网络后重试。")
             return
@@ -481,7 +596,11 @@ final class Viewer: Identifiable {
             seconds = max(0, (deadline - now + 999) / 1000)
             if now >= deadline {
                 if stage == .requesting { stop("等待授权超时") }
-                else if viaHome { stop("PaCore 交互连接超时，两端都需要能直连家庭服务器。") }
+                else if viaHome { tryTURN(homeFailure) }
+                else if viaTURN {
+                    trace("remote_turn_fail")
+                    stop(homeFailure + " TURN 中转连接超时。")
+                }
                 else { stop((line?.failureHint ?? "主机没有回复") + "，请检查网络后重试。") }
             }
         }
@@ -512,7 +631,7 @@ final class Viewer: Identifiable {
         command(["t":"focus","active":false])
     }
     func profile() {
-        guard !viaHome else { return }
+        guard !viaHome, !viaTURN else { return }
         command(["t":"quality","width":min(video == nil ? 1920 : 2560,max(640,profileWidth)),
                  "fps":min(video == nil ? 24 : 60,max(3,profileFPS)),
                  "quality":min(85,max(35,quality))])
@@ -543,6 +662,7 @@ final class Viewer: Identifiable {
     func stop(_ reason: String, notify: Bool = true) {
         guard stage != .ended else { return }
         stage = .ended
+        trace("remote_end")
         self.reason = reason
         timer?.cancel()
         reader?.cancel()

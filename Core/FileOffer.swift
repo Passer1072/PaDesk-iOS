@@ -21,22 +21,22 @@ struct FileOffer: Codable, Equatable, Sendable, Identifiable {
     var directOnly: Bool { !can_cloud && [.waiting,.accepted,.received].contains(stage) }
     func label(for me: String) -> String {
         if terminal || me == from { return status }
-        if me != to { return stage == .cloud ? "云端可下载" : "等待原设备归档" }
-        if stage == .cloud { return delivered ? "已接收 · 已归档" : "云端待接收" }
-        if delivered { return can_cloud ? "已接收 · 正在归档" : "已接收 · 仅直连" }
+        if me != to { return stage == .cloud ? "可下载" : "等待原设备同步" }
+        if stage == .cloud { return delivered ? "可重新下载" : "点击接收" }
+        if delivered { return can_cloud ? "已接收" : "已接收 · 仅直连" }
         if stage == .waiting || stage == .accepted { return can_cloud ? "点击接收" : "点击接收 · 仅直连" }
-        return "等待云端归档"
+        return "等待对方发送"
     }
     var status: String {
+        if delivered && !terminal { return "对方已接收" }
         switch stage {
         case .waiting: return peer_online ? (can_cloud ? "等待接收方同意" : "等待接收方同意 · 仅直连") :
             (can_cloud ? "对方离线，转入云端" : "等待对方上线 · 仅直连")
         case .accepted: return peer_online ? (can_cloud ? "已同意，正在连接" : "已同意 · 仅直连") :
             (can_cloud ? "等待对方上线" : "等待对方上线 · 仅直连")
-        case .cloudRequested: return "等待云端传输"
-        case .uploading: return delivered ? "对方已接收 · 正在归档" : "正在归档"
-        case .cloud: return delivered ? "对方已接收 · 已归档" : "已归档"
-        case .received: return can_cloud ? "对方已接收 · 等待归档" : "对方已接收 · 仅直连"
+        case .cloudRequested, .uploading: return "发送中"
+        case .cloud: return "已发送 · 等待接收"
+        case .received: return "等待回执"
         case .declined: return "已拒收"
         case .cancelled: return "已取消"
         case .deleted: return "云端已清理"

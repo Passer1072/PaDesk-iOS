@@ -44,3 +44,68 @@ struct ICEQueue: Sendable {
         return pending
     }
 }
+
+/// The bridge accepts one follow-up per authenticated session. Wait for the
+/// channel to open, observing failures from both jobs, then cancel unused work.
+enum BridgeICE {
+    enum Stage: Sendable { case offer, ice, iceFailed }
+    private struct Offer: Encodable {
+        let type = "offer", trickle = true
+        let sdp: String
+    }
+    private struct Answer: Decodable { let type,sid,sdp: String }
+    private struct Finish: Encodable {
+        let type = "ice"
+        let sid,sdp: String
+    }
+    private struct Candidates: Decodable {
+        let type,sid: String
+        let complete: Bool
+        let candidates: [ICE]
+    }
+
+    static func connect(_ api: API, sdp: String,
+                        open: @escaping @Sendable (String) async throws -> Void,
+                        gather: @escaping @Sendable () async throws -> String?,
+                        accept: @escaping @Sendable (ICEBatch) throws -> Void,
+                        progress: @escaping @Sendable (Stage) async -> Void) async throws {
+        await progress(.offer)
+        let reply: Answer = try await api.post("/rtc/offer",Offer(sdp:sdp))
+        guard reply.type == "answer", Wire.isDigest(reply.sid) else { throw PaError.mismatch }
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            defer { group.cancelAll() }
+            group.addTask {
+                try await open(reply.sdp)
+                return true
+            }
+            group.addTask {
+                do {
+                    guard let full = try await gather() else { return false }
+                    try Task.checkCancellation()
+                    guard !full.isEmpty, full.utf8.count <= 65_536 else { throw PaError.mismatch }
+                    await progress(.ice)
+                    let extra: Candidates = try await api.post("/rtc/offer",Finish(sid:reply.sid,sdp:full))
+                    guard extra.type == "ice", extra.sid == reply.sid, extra.complete,
+                          extra.candidates.count <= 64 else { throw PaError.mismatch }
+                    for item in extra.candidates {
+                        try item.validate()
+                        guard item.sdpMLineIndex == 0 else { throw PaError.mismatch }
+                    }
+                    for start in stride(from:0,to:extra.candidates.count,by:16) {
+                        let items = Array(extra.candidates.dropFirst(start).prefix(16))
+                        try accept(ICEBatch(values:items,complete:start + items.count == extra.candidates.count))
+                    }
+                    return false
+                } catch {
+                    if !Task.isCancelled { await progress(.iceFailed) }
+                    throw error
+                }
+            }
+            while let opened = try await group.next() {
+                if opened { return }
+            }
+            throw PaError.disconnected
+        }
+        try Task.checkCancellation()
+    }
+}

@@ -5,29 +5,48 @@ struct PaDeskApp: App {
     @Environment(\.scenePhase) private var phase
     @AppStorage("palette") private var palette = 0
     @AppStorage("layout") private var layout = 0
+    @AppStorage("particle") private var particle = 0
+    @AppStorage("surface") private var surface = 0
+    @AppStorage("motion") private var motion = 2
+    @AppStorage("tabBar") private var tabBar = 0
+    @AppStorage("fxMesh") private var fxMesh = true
+    @AppStorage("fxParticles") private var fxParticles = true
+    @AppStorage("fxTouch") private var fxTouch = true
+    @AppStorage("fxHaptic") private var fxHaptic = true
+    @AppStorage("fxGyro") private var fxGyro = true
+    @AppStorage("fxSpring") private var fxSpring = true
     @State private var access = Access()
+    @State private var motionState = MotionState()
+    @State private var bursts = BurstBus()
 
     var body: some Scene {
-        let style = Style(palette, layout)
+        let style = Style(palette, layout, particle: particle, surface: surface,
+                          motion: motion, tabBar: tabBar,
+                          fxMesh: fxMesh, fxParticles: fxParticles, fxTouch: fxTouch,
+                          fxHaptic: fxHaptic, fxGyro: fxGyro, fxSpring: fxSpring)
         WindowGroup {
-            Group {
-                if let desk = access.desk {
-                    Home(desk: desk).id(desk.me.id)
-                } else if let pending = access.pending {
-                    ApprovalWait(device: pending)
-                } else if !access.restored {
-                    VStack(spacing: 22) {
-                        Image("Mark").resizable().frame(width: 76, height: 76)
-                        ProgressView()
+            ZStack {
+                AmbientCanvas(paused: access.viewer != nil)
+                Group {
+                    if let desk = access.desk {
+                        Home(desk: desk).id(desk.me.id)
+                    } else if let pending = access.pending {
+                        ApprovalWait(device: pending)
+                    } else if !access.restored {
+                        VStack(spacing: 22) {
+                            Image("Mark").resizable().frame(width: 76, height: 76)
+                            ProgressView()
+                        }
+                    } else {
+                        // Each origin starts with a fresh form, including all secure fields.
+                        Login().id(access.origin?.address)
                     }
-                } else {
-                    // Each origin starts with a fresh form, including all secure fields.
-                    Login().id(access.origin?.address)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(style.background.ignoresSafeArea())
             .environment(access)
+            .environment(motionState)
+            .environment(bursts)
             .environment(\.deskStyle, style)
             .tint(style.accent)
             .preferredColorScheme(style.dark ? .dark : .light)
@@ -59,6 +78,7 @@ private struct Login: View {
     @State private var device = "iPhone"
     @State private var code = ""
     @State private var register = false
+    @State private var showAppearance = false
     @FocusState private var focus: Field?
     private enum Field { case account, password, name, code }
     var body: some View {
@@ -107,8 +127,8 @@ private struct Login: View {
                             .autocorrectionDisabled().submitLabel(.next)
                             .onSubmit { access.selectServer(serverInput) }
                             .frame(minHeight:54).padding(.horizontal,16)
-                            .background(style.panel,in:RoundedRectangle(cornerRadius:14))
-                            .overlay(RoundedRectangle(cornerRadius:14).stroke(style.line))
+                            .background(style.card,in:RoundedRectangle(cornerRadius:16,style:.continuous))
+                            .overlay(RoundedRectangle(cornerRadius:16,style:.continuous).stroke(style.line))
                         if let notice = access.notice { StatusLine(message:notice) }
                         Button("继续") { access.selectServer(serverInput) }
                             .buttonStyle(PrimaryAction()).disabled(serverInput.isEmpty || access.working)
@@ -142,8 +162,8 @@ private struct Login: View {
                                     .focused($focus, equals: .code).submitLabel(.go)
                                     .onSubmit { submit() }.frame(minHeight: 54)
                             }
-                        }.padding(.horizontal, 16).background(style.panel, in: RoundedRectangle(cornerRadius: 14))
-                            .overlay(RoundedRectangle(cornerRadius: 14).stroke(style.line))
+                        }.padding(.horizontal, 16).background(style.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(style.line))
                         if let notice = access.notice { StatusLine(message: notice) }
                         Button(action: submit) {
                             if access.working { ProgressView() }
@@ -156,10 +176,24 @@ private struct Login: View {
                 .frame(maxWidth: 490).padding(.horizontal, 22).padding(.vertical, 12)
                 .frame(maxWidth: .infinity)
             }
-            .background(style.background.ignoresSafeArea())
+            .background(Color.clear)
             .scrollDismissesKeyboard(.interactively)
+            .sheet(isPresented: $showAppearance) {
+                NavigationStack {
+                    AppearanceView()
+                        .background(AmbientCanvas(paused: true))
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("完成") { showAppearance = false }
+                            }
+                        }
+                }
+            }
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { showAppearance = true } label: {
+                        Image(systemName: "paintpalette").iconButton("外观工坊")
+                    }
                     Help("登录","填写管理员提供的 PaCore HTTPS 域名，可带端口。核对完整地址后再输入账号密码。不同服务器分别保存设备密钥，首次登录须在可信设备上批准。PaDesk 不保存密码。")
                 }
             }
@@ -191,14 +225,15 @@ private struct ApprovalWait: View {
                     Text("请在已登录设备上核对以下指纹，确认无误后批准。")
                     Text(verbatim: device.fingerprint).font(.body.monospaced())
                         .textSelection(.enabled).padding(16)
-                        .background(style.selected, in: RoundedRectangle(cornerRadius: 14))
+                        .background(style.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(style.line))
                     if let notice = access.notice { StatusLine(message: notice) }
                     Button("已批准，刷新") { Task { await access.checkApproval() } }.buttonStyle(PrimaryAction())
                     if access.pendingRecovery { RecoveryPanel() }
                     Button("退出登录", role: .destructive) { access.signOut() }.frame(maxWidth: .infinity, minHeight: 44)
                 }.padding(24).frame(maxWidth: 500)
             }
-            .background(style.background.ignoresSafeArea())
+            .background(Color.clear)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Help("批准设备","在另一台已批准设备的「我的」里打开待批准设备。逐组核对 SHA-256 指纹。设备名可以重复，请勿只凭名称批准。")

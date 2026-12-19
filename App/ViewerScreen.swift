@@ -109,9 +109,10 @@ struct ViewerScreen: View {
     }
 
     private var routeStatus: some View {
-        Text(viewer.recovering ? "网络恢复中" : (viewer.viaHome ? "PaCore 交互" : "P2P 直连"))
+        Text(viewer.recovering ? "网络恢复中" :
+             (viewer.viaTURN && viewer.turnSeconds <= 30 ? "TURN · 剩余 \(viewer.turnSeconds) 秒" : viewer.routeTitle))
             .font(.caption.weight(.semibold))
-            .foregroundStyle(viewer.viaHome || viewer.recovering ? Color.orange : Color(rgb:0x75dfb6))
+            .foregroundStyle(viewer.viaHome || viewer.viaTURN || viewer.recovering ? Color.orange : Color(rgb:0x75dfb6))
     }
     private var controlStatus: some View {
         Text(viewer.granted ? (viewer.focused ? "控制中" : "已暂停") : "仅查看")
@@ -190,7 +191,7 @@ private struct Quality: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section(viewer.viaHome ? "PaCore 交互" : "P2P 直连") {
+                Section(viewer.routeTitle) {
                     if viewer.dimensions.width > 0 {
                         LabeledContent("当前画面",value:"\(Int(viewer.dimensions.width)) × \(Int(viewer.dimensions.height))")
                     }
@@ -203,9 +204,12 @@ private struct Quality: View {
                     }
                     if viewer.viaHome {
                         Help("连接方式","\(viewer.directFailure)。手机和电脑分别直连 PaCore，按需更新桌面变化区域。")
+                    } else if viewer.viaTURN {
+                        LabeledContent("剩余时间",value:"\(viewer.turnSeconds) 秒")
+                        Help("连接方式","直连和家庭中转均未建立。当前使用 Cloudflare TURN 转发加密数据，达到时间或流量上限后自动结束。")
                     }
                 }
-                if !viewer.viaHome {
+                if !viewer.viaHome && !viewer.viaTURN {
                     Section(viewer.video == nil ? "JPEG" : "H.264") {
                         if viewer.video != nil {
                             HStack {
@@ -233,7 +237,7 @@ private struct Quality: View {
                 }
             }.navigationTitle("画面与控制").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement:.confirmationAction) {
-                    Button(viewer.viaHome ? "完成" : "应用") { viewer.profile(); dismiss() }
+                    Button(viewer.viaHome || viewer.viaTURN ? "完成" : "应用") { viewer.profile(); dismiss() }
                 }}
         }
     }

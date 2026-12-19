@@ -88,7 +88,7 @@ actor TestArchive: ArchiveTransport {
         self.token = token
         dropFirstAck = drop
     }
-    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int) async throws -> Data {
+    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int, fastFallback: Bool) async throws -> Data {
         if request.op == "GET" {
             gets += 1
             if gets == 1 { try await beforeFirstRead?() }

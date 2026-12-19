@@ -11,7 +11,7 @@ private final class FriendFixture: ControlTransport, ArchiveTransport {
     var writes: [String] = []
     var unexpected = false
 
-    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int) async throws -> Data {
+    func exchange(_ request: ArchiveRequest, packet: Data?, expected: Int, fastFallback: Bool) async throws -> Data {
         unexpected = true
         throw PaError.mismatch
     }
