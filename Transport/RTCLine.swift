@@ -37,6 +37,7 @@ final class RTCLine: NSObject, @unchecked Sendable {
     private var terminated = false
     private var disposed = false
     private var gathered: [ICE] = []
+    private var offeredCandidates = Set<String>()
     private var gatheredCount = 0
     private var gatheringComplete = false
     private var remoteICE = ICEQueue()
@@ -44,6 +45,8 @@ final class RTCLine: NSObject, @unchecked Sendable {
 
     private let desktop: Bool
     private let relayOnly: Bool
+    private let trace: (@MainActor @Sendable (String) -> Void)?
+    private var reported = Set<String>()
     private var interrupted = false
     private var failedCandidates = 0
     private var publicPath = false
@@ -59,10 +62,12 @@ final class RTCLine: NSObject, @unchecked Sendable {
         }
     }
 
-    init(remote: Bool, h264: Bool = false, home: Bool = false, turn: RemoteTURN? = nil) throws {
+    init(remote: Bool, h264: Bool = false, home: Bool = false, turn: RemoteTURN? = nil,
+         trace: (@MainActor @Sendable (String) -> Void)? = nil) throws {
         guard !home || (!h264 && !remote), turn == nil || (remote && !h264) else { throw PaError.mismatch }
         desktop = remote || home
         relayOnly = turn != nil
+        self.trace = trace
         let config = RTCConfiguration()
         if let turn {
             _ = try turn.lifetime()
@@ -117,6 +122,12 @@ final class RTCLine: NSObject, @unchecked Sendable {
         return terminated
     }
     var isOpen: Bool { !isStopped && channels.values.allSatisfy { $0.readyState == .open } }
+    // WebRTC callbacks may run on its signaling thread. Emit only fixed codes,
+    // once per connection, and suppress events caused by our own teardown.
+    private func report(_ code: String) {
+        guard let trace, gate.withLock({ !disposed && reported.insert(code).inserted }) else { return }
+        Task { @MainActor in trace(code) }
+    }
     private func fail() {
         gate.lock()
         terminated = true
@@ -152,22 +163,57 @@ final class RTCLine: NSObject, @unchecked Sendable {
                 if error == nil { continuation.resume() } else { continuation.resume(throwing: PaError.disconnected) }
             }
         }
+        if relayOnly { return try await relayOffer() }
+        // A local candidate usually arrives in the first signaling tick.
+        // Include it in the offer rather than paying an extra HTTP round trip
+        // for the first trickle message. Never wait for STUN on this path.
+        let directTrickle = trickle && channels[.control] != nil
+        if directTrickle && gate.withLock({ gathered.isEmpty && !gatheringComplete }) {
+            try await Task.sleep(for:.milliseconds(40))
+        }
         let deadline = ContinuousClock.now.advanced(by: .seconds(15))
         while !trickle && connection.iceGatheringState != .complete {
             guard !isStopped else { throw PaError.disconnected }
-            // A blocked second TURN port must not discard an already usable
-            // relay allocation. The offer still goes through strict relay-only validation.
-            if ContinuousClock.now >= deadline {
-                guard relayOnly, let partial = connection.localDescription?.sdp,
-                      (try? RemoteTURN.validateSDP(partial,viewer:true)) != nil else { throw PaError.timedOut }
-                break
-            }
+            if ContinuousClock.now >= deadline { throw PaError.timedOut }
             try await Task.sleep(for: .milliseconds(40))
         }
         try Task.checkCancellation()
         guard !isStopped, let sdp = connection.localDescription?.sdp, !sdp.isEmpty, sdp.utf8.count <= 65_536
         else { throw PaError.mismatch }
+        if directTrickle {
+            let included = sdp.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("a=candidate:") }
+            gate.withLock { offeredCandidates = Set(included.map { String($0.dropFirst(2)) }) }
+        }
         return sdp
+    }
+
+    // The host gets a single immutable relay-only offer. A second blocked
+    // TURN port must not delay an already valid allocation by 15 seconds.
+    private func relayOffer() async throws -> String {
+        var timing = ICEOfferTiming()
+        while true {
+            try Task.checkCancellation()
+            guard !isStopped else { throw PaError.disconnected }
+            let complete = connection.iceGatheringState == .complete
+            let elapsed = timing.elapsedMS
+            let sdp = connection.localDescription?.sdp ?? ""
+            let usable = sdp.contains(" typ relay") && (try? RemoteTURN.validateSDP(sdp,viewer:true)) != nil
+            if usable { report("remote_turn_relay") }
+            let settled = timing.ready(elapsed:elapsed,usable:usable)
+            if complete || elapsed >= 15_000 || settled {
+                guard usable else {
+                    if sdp.contains("a=candidate:") {
+                        report("remote_turn_invalid")
+                        throw PaError.mismatch
+                    }
+                    report("remote_turn_no_relay")
+                    throw PaError.timedOut
+                }
+                if !complete { report("remote_turn_early") }
+                return sdp
+            }
+            try await Task.sleep(for:.milliseconds(50))
+        }
     }
 
     func connectBridge(_ api: API,
@@ -177,11 +223,22 @@ final class RTCLine: NSObject, @unchecked Sendable {
         try await BridgeICE.connect(api,sdp:sdp,open:{ [self] answer in
             try await connect(answer)
         },gather:{ [self] in
-            // Do not consume the only continuation on a host-only snapshot while
-            // cellular STUN is pending. A LAN success cancels this task immediately.
-            let end = ContinuousClock.now.advanced(by:.seconds(15))
-            while !isStopped && !isOpen && connection.iceGatheringState != .complete
-                    && ContinuousClock.now < end {
+            // The bridge accepts just one continuation. Allow STUN to produce a
+            // public path first, but leave time to receive the bridge's own ICE.
+            // Archive transfers retain the full gathering budget.
+            var timing = ICEOfferTiming()
+            while !isStopped && !isOpen && connection.iceGatheringState != .complete {
+                let elapsed = timing.elapsedMS
+                if desktop {
+                    if timing.ready(elapsed:elapsed,usable:gate.withLock({ publicPath || ipv6Path })) {
+                        report("remote_home_early")
+                        break
+                    }
+                    if elapsed >= 3_000 {
+                        report("remote_home_gather_limit")
+                        break
+                    }
+                } else if elapsed >= 15_000 { break }
                 try await Task.sleep(for:.milliseconds(40))
             }
             try Task.checkCancellation()
@@ -221,6 +278,10 @@ final class RTCLine: NSObject, @unchecked Sendable {
     private func batch() -> ICEBatch? {
         gate.lock()
         defer { gate.unlock() }
+        if !offeredCandidates.isEmpty {
+            let included = offeredCandidates
+            gathered.removeAll { included.contains($0.candidate) }
+        }
         guard !gathered.isEmpty || gatheringComplete else { return nil }
         let values = Array(gathered.prefix(16))
         gathered.removeFirst(values.count)
@@ -260,6 +321,7 @@ final class RTCLine: NSObject, @unchecked Sendable {
             connection.add(candidate) { [weak self] error in
                 guard let self, error != nil else { return }
                 self.gate.withLock { self.failedCandidates += 1 }
+                self.report("remote_ice_rejected")
             }
         }
     }
@@ -305,9 +367,14 @@ extension RTCLine: RTCPeerConnectionDelegate, RTCDataChannelDelegate {
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
         if newState == .disconnected && desktop {
             gate.withLock { interrupted = true }
+            report("remote_ice_lost")
         } else if [.connected, .completed].contains(newState) {
             gate.withLock { interrupted = false }
-        } else if [.disconnected, .failed, .closed].contains(newState) { fail() }
+            report("remote_ice_connected")
+        } else if [.disconnected, .failed, .closed].contains(newState) {
+            report("remote_ice_failed")
+            fail()
+        }
     }
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {
         if newState == .complete {
@@ -322,26 +389,35 @@ extension RTCLine: RTCPeerConnectionDelegate, RTCDataChannelDelegate {
         do { try info.validate() } catch { return }
         gate.lock()
         let fields = info.candidate.split(separator:" ")
-        if fields.count >= 8 {
+        if fields.count >= 8 && fields[2].lowercased() == "udp" {
             publicPath = publicPath || fields[7] == "srflx"
             let host = fields[4]
             ipv6Path = ipv6Path || (host.contains(":") && (host.first == "2" || host.first == "3"))
         }
+        let hasPublic = publicPath, hasIPv6 = ipv6Path
         if !gatheringComplete && gatheredCount < 64 {
             gathered.append(info)
             gatheredCount += 1
         }
         gate.unlock()
+        if hasPublic { report("remote_ice_srflx") }
+        if hasIPv6 { report("remote_ice_v6") }
     }
     func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
     func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) { fail() }
     func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
-        if dataChannel.readyState == .closing || dataChannel.readyState == .closed { fail() }
+        if dataChannel.readyState == .closing || dataChannel.readyState == .closed {
+            report("remote_channel_closed")
+            fail()
+        }
     }
     func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
         guard let label = Channel(rawValue: dataChannel.label), channels[label] === dataChannel,
               !buffer.data.isEmpty, buffer.data.count <= Wire.frame else { fail(); return }
         let frame = ChannelFrame(channel: label, data: buffer.data, binary: buffer.isBinary)
-        if case .dropped = input.yield(frame) { fail() }
+        if case .dropped = input.yield(frame) {
+            report("remote_queue_overflow")
+            fail()
+        }
     }
 }

@@ -67,6 +67,7 @@ struct RemoteSignal: Codable, Equatable {
     var grant, key: String?
     var turn: Bool?
     var reason: String?
+    var diagnosticSeconds: Int?
 }
 
 struct RemoteHandshake {
@@ -96,11 +97,12 @@ struct RemoteHandshake {
         started = start
     }
 
-    func request() throws -> RemoteSignal {
+    func request(diagnosticSeconds: Int = 0) throws -> RemoteSignal {
         guard state == .requesting else { throw PaError.mismatch }
         return RemoteSignal(id: Wire.id(), from: me.id, to: peer.id, sid: sid, t: "request",
                             control: wantControl, formats: allowVideo ? ["h264-rtp-v1","jpeg-v1"] : ["jpeg-v1"],
-                            trickle: true, home: true, turn: true)
+                            trickle: true, home: true, turn: true,
+                            diagnosticSeconds: (1...900).contains(diagnosticSeconds) ? diagnosticSeconds : nil)
     }
 
     mutating func offer(_ sdp: String) throws -> RemoteSignal {

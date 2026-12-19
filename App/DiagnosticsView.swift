@@ -19,7 +19,8 @@ struct DiagnosticsView: View {
                 }.listRowBackground(style.panel)
                 Section("最近事件") {
                     ForEach(mode.last, id:\.seq) { event in
-                        LabeledContent(event.code,value:"\(event.ms) ms")
+                        LabeledContent("#\(event.seq)  \(event.code)",
+                                       value:String(event.ms) + (event.code == "remote_fps" ? " fps" : " ms"))
                             .font(.footnote.monospacedDigit())
                     }
                 }.listRowBackground(style.panel)
@@ -45,7 +46,7 @@ struct DiagnosticsView: View {
             Button("回传到 " + pc.name) { mode.start(desk,pc:pc) }
             Button("取消",role:.cancel) {}
         } message: { _ in
-            Text("仅发送连接、传输阶段与耗时。电脑可在「账号与设备 → iPhone 联调」查看。锁屏或进入后台自动关闭。")
+            Text("向所选电脑加密回传连接阶段、耗时和故障类型。该电脑会在本次远控中记录心跳、画面发送和队列统计。手机锁屏或进入后台自动停止回传。")
         }
     }
 }

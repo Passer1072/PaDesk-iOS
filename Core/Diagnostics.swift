@@ -14,6 +14,23 @@ struct DiagnosticEvent: Codable, Equatable {
         "remote_home_offer", "remote_home_ice", "remote_home_ice_fail", "remote_home_ready",
         "remote_home_fail", "remote_turn", "remote_turn_disabled", "remote_turn_offer",
         "remote_turn_answer", "remote_turn_fail", "remote_turn_expired", "remote_active",
+        "remote_fps", "remote_screen_timeout",
+        "remote_auth_start", "remote_auth_ms", "remote_auth_retry",
+        "remote_auth_network", "remote_auth_http", "remote_auth_invalid",
+        "remote_auth_timeout", "remote_home_sent", "remote_turn_lease",
+        "remote_turn_no_lease", "remote_turn_sdp", "remote_turn_send",
+        "remote_turn_timeout", "remote_turn_connect", "remote_ping_tx",
+        "remote_control_rx", "remote_ping_rx", "remote_pong_tx",
+        "remote_pong_rx", "remote_pong_late", "remote_rtt_ms",
+        "remote_first_piece", "remote_first_frame", "remote_decode_fail",
+        "remote_display", "remote_no_piece", "remote_no_screen",
+        "remote_heartbeat_lost", "remote_channel_lost", "remote_send_fail",
+        "remote_ice_lost", "remote_read_fail", "remote_bad_packet",
+        "remote_host_end", "remote_ice_srflx", "remote_ice_v6",
+        "remote_turn_relay", "remote_turn_early", "remote_turn_no_relay",
+        "remote_turn_invalid", "remote_home_early", "remote_home_gather_limit",
+        "remote_ice_connected", "remote_ice_failed", "remote_ice_rejected",
+        "remote_channel_closed", "remote_queue_overflow",
         "remote_end", "archive_start", "archive_connected", "archive_timeout",
         "archive_disconnected", "archive_https", "archive_done", "archive_retry",
         "archive_error",
@@ -56,6 +73,11 @@ final class DiagnosticMode {
             desk.peers[pc.id]?.canHost(for: desk.me) == true
     }
 
+    func remaining(for peerID: String) -> Int {
+        guard destination?.id == peerID else { return 0 }
+        return max(0, min(900, Int(ContinuousClock.now.duration(to: expires).components.seconds)))
+    }
+
     func start(_ desk: Desk, pc: Device) {
         guard destination == nil, Self.canSend(desk, to: pc) else { return }
         let session = Wire.id()
@@ -88,7 +110,17 @@ final class DiagnosticMode {
                 do {
                     let signal = DiagnosticSignal(from:desk.me.id,to:pc.id,sid:session,events:events)
                     let box = try desk.identity.seal(signal,peerKey:pc.public_key)
-                    try await desk.api.sendSignal(id:signal.id,peer:pc.id,encrypted:box)
+                    // Retry the identical encrypted envelope once. The host filters duplicate IDs.
+                    do {
+                        try await desk.api.sendSignal(id:signal.id,peer:pc.id,encrypted:box)
+                    } catch {
+                        guard !Task.isCancelled, self.generation == session else { return }
+                        guard self.remaining(for:pc.id) > 1, Self.canSend(desk,to:pc) else { self.stop(); return }
+                        try await Task.sleep(for:.milliseconds(500))
+                        guard self.generation == session else { return }
+                        guard ContinuousClock.now < self.expires, Self.canSend(desk,to:pc) else { self.stop(); return }
+                        try await desk.api.sendSignal(id:signal.id,peer:pc.id,encrypted:box)
+                    }
                     guard self.generation == session else { return }
                     self.sent += events.count
                     self.failed = false
@@ -123,10 +155,10 @@ final class DiagnosticMode {
         guard destination != nil, ContinuousClock.now < expires,
               let event = DiagnosticEvent(code,ms,seq+1) else { return }
         seq += 1
-        if pending.count == 48 { pending.removeFirst() }
+        if pending.count == 96 { pending.removeFirst(); failed = true }
         pending.append(event)
         last.insert(event, at:0)
-        if last.count > 40 { last.removeLast() }
+        if last.count > 120 { last.removeLast() }
     }
 
     func stop() {

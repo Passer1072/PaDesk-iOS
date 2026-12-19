@@ -1,0 +1,25 @@
+func testRemoteHeartbeat() throws {
+    var probes = RemoteHeartbeat()
+    try expect(probes.isDue(0))
+    probes.sent(0)
+    try expect(!probes.isDue(1_999))
+    try expect(probes.isDue(2_000))
+    probes.sent(2_000)
+    try expect(probes.acknowledge(0, now:2_750) == 2_750)
+    try expect(probes.acknowledge(0, now:2_900) == nil)
+    try expect(probes.acknowledge(1_000, now:2_900) == nil)
+    try expect(probes.acknowledge(2_000, now:2_950) == 950)
+    probes.sent(4_000)
+    probes.sent(6_000)
+    try expect(probes.acknowledge(6_000, now:6_010) == 10)
+    try expect(probes.acknowledge(4_000, now:14_000) == 10_000)
+    probes.sent(16_000)
+    try expect(probes.acknowledge(16_000, now:26_001) == nil)
+    for instant in stride(from:28_000, through:60_000, by:2_000) {
+        probes.sent(instant)
+    }
+    try expect(probes.acknowledge(48_000, now:60_001) == nil)
+    try expect(probes.acknowledge(50_000, now:60_000) == 10_000)
+    try expect(probes.acknowledge(60_000, now:60_100) == 100)
+    print("PASS remote delayed, reordered, duplicate, unsolicited and expired heartbeat acknowledgements")
+}

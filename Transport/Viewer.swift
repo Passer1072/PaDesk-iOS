@@ -83,7 +83,12 @@ final class Viewer: Identifiable {
     @ObservationIgnored private var sampleCount: UInt = 0
     @ObservationIgnored private var deadline = monotonicMS() + 45_000
     @ObservationIgnored private var lastReceived = 0
-    @ObservationIgnored private var lastPing = 0
+    @ObservationIgnored private var heartbeat = RemoteHeartbeat()
+    @ObservationIgnored private var traced: Set<String> = []
+    @ObservationIgnored private var nextRTTTrace = 0
+    @ObservationIgnored private var openedAt = 0
+    @ObservationIgnored private var sampleStart = 0
+    @ObservationIgnored private var sampleFrames = 0
     @ObservationIgnored private var lastStats = 0
     @ObservationIgnored private var frames = 0
     @ObservationIgnored private var number = 0
@@ -109,8 +114,12 @@ final class Viewer: Identifiable {
         handshake = try RemoteHandshake(me: desk.me, peer: peer, control: control,video:RTCLine.supportsVideo)
     }
 
-    private func trace(_ step: String) {
-        RemoteTrace.sink?(step,max(0,monotonicMS() - began))
+    private func trace(_ step: String, ms: Int? = nil) {
+        RemoteTrace.sink?(step,max(0,ms ?? (monotonicMS() - began)))
+    }
+
+    private func traceOnce(_ step: String) {
+        if traced.insert(step).inserted { trace(step) }
     }
 
     func start() {
@@ -119,7 +128,7 @@ final class Viewer: Identifiable {
         negotiation = Task { [weak self] in
             guard let self else { return }
             do {
-                try await send(handshake.request())
+                try await send(handshake.request(diagnosticSeconds: desk.diagnostics.remaining(for: peer.id)))
             } catch {
                 if !Task.isCancelled { stop(friendly(error), notify: false) }
             }
@@ -131,28 +140,59 @@ final class Viewer: Identifiable {
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             }
         }
+        let verification = desk.api.remoteAuthorization()
         sessionGuard = Task { [weak self] in
+            var failures = 0
+            var nextSample = 0
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                // A successful check leaves five seconds until the next one
+                // and eight seconds for a short request and bounded retries.
+                let wait = failures == 0 ? 5_000 : (failures == 1 ? 400 : 950)
+                do { try await Task.sleep(for: .milliseconds(wait)) } catch { return }
                 guard let self, stage != .ended else { return }
+                let started = monotonicMS()
+                guard authorizationFresh(started) else { return }
+                if failures > 0 { trace("remote_auth_retry") }
+                else if started >= nextSample { trace("remote_auth_start") }
                 do {
-                    let account = try await desk.api.me()
+                    let account = try await verification.me()
+                    guard !Task.isCancelled, stage != .ended else { return }
                     try account.validate(name: desk.user.username, identity: desk.identity, prior: desk.me)
                     guard account.device.active else { throw PaError.mismatch }
-                    lastVerified = monotonicMS()
+                    let now = monotonicMS()
+                    guard authorizationFresh(now) else { return }
+                    if failures > 0 || started >= nextSample || now - started >= 2_000 {
+                        trace("remote_auth_ms", ms:now - started)
+                        nextSample = now + 30_000
+                    }
+                    failures = 0
+                    lastVerified = now
                     if interruption == 0 { recovering = false }
                 } catch {
-                    if Task.isCancelled { return }
-                    if authorizationFailure(error) { stop("设备授权已失效"); return }
-                    signalInterrupted()
-                    if monotonicMS() - lastVerified > 12_000 {
-                        stop("无法验证设备授权，请检查网络后重试")
+                    if Task.isCancelled || stage == .ended { return }
+                    if authorizationFailure(error) {
+                        trace("remote_auth_invalid")
+                        stop("设备授权已失效")
                         return
                     }
-                    continue
+                    trace(error is URLError ? "remote_auth_network" : "remote_auth_http")
+                    signalInterrupted()
+                    failures += 1
+                    // The independent 13 s watchdog stays active, including
+                    // when repeated immediate HTTP failures exhaust retries.
+                    if failures >= 3 { return }
                 }
             }
         }
+    }
+
+    private func authorizationFresh(_ now: Int) -> Bool {
+        guard now - lastVerified <= 13_000 else {
+            trace("remote_auth_timeout")
+            stop("无法继续验证设备授权，请检查网络后重试。")
+            return false
+        }
+        return true
     }
 
     private func authorizationFailure(_ error: Error) -> Bool {
@@ -189,12 +229,13 @@ final class Viewer: Identifiable {
                 granted = handshake.granted
                 stage = .connecting
                 deadline = monotonicMS() + 35_000
-                homeTime = handshake.homeGrant == nil ? 0 : monotonicMS() + 10_500
+                homeTime = handshake.homeGrant == nil ? 0 :
+                    monotonicMS() + (handshake.turnGrant == nil ? 10_500 : 7_500)
                 // No SDP, STUN or network candidates before explicit Windows consent.
                 negotiation = Task { [weak self] in
                     guard let self else { return }
                     do {
-                        let link = try RTCLine(remote:true,h264:handshake.video)
+                        let link = try RTCLine(remote:true,h264:handshake.video,trace:{ [weak self] in self?.trace($0) })
                         line = link
                         let sdp = try await link.offer(trickle:handshake.trickle)
                         try Task.checkCancellation()
@@ -214,7 +255,13 @@ final class Viewer: Identifiable {
                 guard (signal.t == "turn-answer") == viaTURN, let sdp = signal.sdp, let link = line
                 else { throw PaError.mismatch }
                 trace(viaTURN ? "remote_turn_answer" : "remote_answer")
-                if homeTime > 0 { homeTime = min(homeTime,monotonicMS()+7_000) }
+                if homeTime > 0 {
+                    let now = monotonicMS()
+                    // Preserve a short connectivity check even when the
+                    // answer is late. A LAN answer can finish much sooner.
+                    homeTime = handshake.turnGrant == nil ? min(homeTime,now + 7_000) :
+                        max(now + 3_000,min(homeTime,now + 4_500))
+                }
                 negotiation = Task { [weak self] in
                     guard let self else { return }
                     do {
@@ -223,15 +270,14 @@ final class Viewer: Identifiable {
                         guard stage == .connecting, line === link, !viaHome else { return }
                         try handshake.activate()
                         homeTime = 0
-                        stage = .active
-                        trace("remote_active")
-                        lastStats = monotonicMS()
-                        lastReceived = lastStats
-                        if handshake.video { attachVideo(link) }
+                        opened()
                         listen(link)
+                        ping(openedAt)
+                        if stage == .active && handshake.video { attachVideo(link) }
                     } catch {
                         if !Task.isCancelled && line === link && stage == .connecting {
                             if viaTURN {
+                                trace("remote_turn_connect")
                                 trace("remote_turn_fail")
                                 stop(homeFailure + " TURN 连接未建立。")
                             } else if let issue = error as? PaError, issue == .disconnected || issue == .timedOut {
@@ -268,24 +314,28 @@ final class Viewer: Identifiable {
         trace("remote_home")
         connectingHint = "正在连接家中 PaCore"
         homeFailure = "未能通知电脑切换至 PaCore。"
-        deadline = monotonicMS() + 25_000
+        deadline = monotonicMS() + (handshake.turnGrant == nil ? 25_000 : 12_000)
         negotiation = Task { [weak self] in
             guard let self else { return }
             do {
                 let (signal,route) = try handshake.selectHome()
+                // The health probe has no session side effects. Overlap it
+                // with notification, but negotiate only after both succeed.
+                struct Support: Decodable { let remote_home: Int? }
+                async let support: Support = desk.api.call("GET","/rtc/health")
                 try await send(signal)
                 try Task.checkCancellation()
                 guard stage == .connecting else { return }
                 homeRequested = true
+                trace("remote_home_sent")
                 homeFailure = "家中 PaCore 网桥未响应。"
-                struct Support: Decodable { let remote_home: Int? }
-                let support: Support = try await desk.api.call("GET","/rtc/health")
+                let status = try await support
                 try Task.checkCancellation()
-                guard support.remote_home == 1 else {
+                guard status.remote_home == 1 else {
                     tryTURN("家中的 PaCore 尚未升级交互通道。")
                     return
                 }
-                let link = try RTCLine(remote:false,home:true)
+                let link = try RTCLine(remote:false,home:true,trace:{ [weak self] in self?.trace($0) })
                 line = link
                 try await link.connectBridge(desk.api) { [weak self] progress in
                     await self?.bridgeStage(progress)
@@ -336,6 +386,7 @@ final class Viewer: Identifiable {
         line?.close()
         line = nil
         homePackets = nil
+        heartbeat = RemoteHeartbeat()
         // Host registration can itself be late. Do not spend ICE's time
         // allowance waiting for PaCore to return a short-lived credential.
         deadline = monotonicMS() + 12_000
@@ -348,12 +399,13 @@ final class Viewer: Identifiable {
                 try Task.checkCancellation()
                 guard stage == .connecting, viaTURN else { return }
                 turnSeconds = try lease.lifetime()
+                trace("remote_turn_lease")
                 turnUntil = requestedAt + turnSeconds * 1000
                 turnExpiresAt = lease.expires_at - 5
                 guard monotonicMS() < turnUntil else { turnExpired(); return }
                 deadline = min(turnUntil, monotonicMS() + 18_000)
                 connectingHint = "正在连接 Cloudflare TURN"
-                let link = try RTCLine(remote:true,turn:lease)
+                let link = try RTCLine(remote:true,turn:lease,trace:{ [weak self] in self?.trace($0) })
                 line = link
                 let sdp = try await link.offer()
                 try Task.checkCancellation()
@@ -366,6 +418,7 @@ final class Viewer: Identifiable {
             } catch {
                 guard !Task.isCancelled, stage == .connecting else { return }
                 if turnUntil == 0 {
+                    trace("remote_turn_no_lease")
                     let explanation: String
                     switch error as? PaError {
                     case .api(_, "turn_disabled"), .api(404, _):
@@ -380,6 +433,7 @@ final class Viewer: Identifiable {
                     trace("remote_turn_fail")
                     stop(failure + " " + explanation)
                 } else {
+                    trace(handshake.state == .turnOffered ? "remote_turn_send" : "remote_turn_sdp")
                     trace("remote_turn_fail")
                     stop(failure + " TURN 连接未建立。")
                 }
@@ -392,6 +446,7 @@ final class Viewer: Identifiable {
         stop("本次 TURN 凭据已到期，请重新发起远控。")
     }
     private func hostEnded(_ cause: String?) {
+        trace("remote_host_end")
         if viaTURN && cause == "turn_expired" {
             trace("remote_turn_expired")
             stop("本次 TURN 凭据已到期，请重新发起远控。",notify:false)
@@ -400,23 +455,39 @@ final class Viewer: Identifiable {
 
     private func proveHome(_ link: RTCLine) throws {
         guard line === link, stage == .connecting, viaHome else { throw PaError.mismatch }
-        lastPing = monotonicMS()
-        let body = try JSONSerialization.data(withJSONObject:["t":"ping","n":lastPing])
+        let now = monotonicMS()
+        let body = try JSONSerialization.data(withJSONObject:["t":"ping","n":now])
         guard let packet = try homePackets?.send(body,motion:false) else { throw PaError.mismatch }
         try link.send(packet,on:.home,binary:true)
+        heartbeat.sent(now)
+        trace("remote_ping_tx")
     }
     private func homeAuthenticated(_ link: RTCLine) throws {
         guard line === link, stage == .connecting, viaHome else { throw PaError.mismatch }
         try handshake.activate()
+        opened()
+    }
+
+    private func opened() {
         stage = .active
         trace("remote_active")
-        lastStats = monotonicMS()
-        lastReceived = lastStats
+        openedAt = monotonicMS()
+        sampleStart = openedAt
+        lastStats = openedAt
+        lastReceived = openedAt
+    }
+
+    private func ping(_ now: Int) {
+        guard heartbeat.isDue(now) else { return }
+        command(["t":"ping","n":now])
+        guard stage == .active else { return }
+        heartbeat.sent(now)
+        traceOnce("remote_ping_tx")
     }
     private func readHome(_ link: RTCLine, _ route: HomeRoute) {
         reader = Task.detached(priority:.userInitiated) { [weak self] in
             var packets = HomePackets(route), parts = HomeRegions(), canvas = HomeCanvas()
-            var ready = false, active = false
+            var ready = false, active = false, receivedPiece = false, assembled = false
             do {
                 for try await frame in link.frames {
                     try Task.checkCancellation()
@@ -436,18 +507,32 @@ final class Viewer: Identifiable {
                     switch packet {
                     case .control(let data): try await self?.control(data)
                     case .region(let data):
+                        if !receivedPiece {
+                            receivedPiece = true
+                            await self?.traceOnce("remote_first_piece")
+                        }
                         if let region = try parts.ingest(data) {
+                            if !assembled {
+                                assembled = true
+                                await self?.traceOnce("remote_first_frame")
+                            }
                             let image = try canvas.draw(region)
                             await self?.display(image,number:region.frame.number)
                         }
                     }
                 }
             } catch PaError.mismatch {
-                if !Task.isCancelled { await self?.stop("交互数据验证失败，会话已停止。") }
+                if !Task.isCancelled {
+                    await self?.trace("remote_bad_packet")
+                    await self?.stop("交互数据验证失败，会话已停止。")
+                }
                 return
             } catch { /* closed or cancelled */ }
             if !Task.isCancelled {
-                if active { await self?.stop("PaCore 交互连接已中断。") }
+                if active {
+                    await self?.trace("remote_read_fail")
+                    await self?.stop("PaCore 交互连接已中断。")
+                }
                 else { await self?.tryTURN("手机已连到 PaCore，未能与电脑会合。") }
             }
         }
@@ -499,24 +584,45 @@ final class Viewer: Identifiable {
     private func listen(_ link: RTCLine) {
         reader = Task.detached(priority: .userInitiated) { [weak self] in
             var assembler = FrameAssembler()
+            var receivedPiece = false, assembled = false, decodeFailed = false
             do {
                 for try await frame in link.frames {
                     try Task.checkCancellation()
                     switch frame.channel {
                     case .screen:
                         guard frame.binary else { throw PaError.mismatch }
-                        if let packet = assembler.ingest(frame.data, now: monotonicMS()),
-                           let image = JPEG.decode(packet) {
-                            await self?.display(image, number: packet.number)
+                        if !receivedPiece {
+                            receivedPiece = true
+                            await self?.traceOnce("remote_first_piece")
                         }
+                        guard let packet = assembler.ingest(frame.data, now: monotonicMS()) else { continue }
+                        if !assembled {
+                            assembled = true
+                            await self?.traceOnce("remote_first_frame")
+                        }
+                        guard let image = JPEG.decode(packet) else {
+                            if !decodeFailed {
+                                decodeFailed = true
+                                await self?.traceOnce("remote_decode_fail")
+                            }
+                            continue
+                        }
+                        await self?.display(image, number: packet.number)
                     case .control:
                         guard !frame.binary, frame.data.count <= 4096 else { throw PaError.mismatch }
                         try await self?.control(frame.data)
                     default: throw PaError.mismatch
                     }
                 }
-            } catch { /* stop below; no frame contents are logged */ }
-            if !Task.isCancelled { await self?.stop("连接已断开") }
+            } catch {
+                if !Task.isCancelled, let issue = error as? PaError, issue.permanent {
+                    await self?.trace("remote_bad_packet")
+                }
+            }
+            if !Task.isCancelled {
+                await self?.trace("remote_read_fail")
+                await self?.stop("连接已断开")
+            }
         }
     }
 
@@ -524,21 +630,34 @@ final class Viewer: Identifiable {
         guard stage == .active, video == nil else { return }
         image = value
         dimensions = CGSize(width:value.width,height:value.height)
+        traceOnce("remote_display")
         frames += 1
         command(["t":"frame", "n":number])
     }
     private func control(_ packet: Data) throws {
         struct Control: Decodable { let t: String; let n: Int?; let format: String?; let reason: String? }
         let event = try Wire.decode(Control.self, packet)
+        guard stage == .active else { return }
+        traceOnce("remote_control_rx")
         switch event.t {
         case "ping":
             guard let n = event.n else { throw PaError.mismatch }
+            traceOnce("remote_ping_rx")
             lastReceived = monotonicMS()
             command(["t":"pong", "n":n])
+            if stage == .active { traceOnce("remote_pong_tx") }
         case "pong":
-            guard let n = event.n, n == lastPing else { return }
-            lastReceived = monotonicMS()
-            rtt = max(1, lastReceived - n)
+            let now = monotonicMS()
+            guard let n = event.n, let elapsed = heartbeat.acknowledge(n,now:now) else { return }
+            lastReceived = now
+            rtt = elapsed
+            traceOnce("remote_pong_rx")
+            let late = n != heartbeat.lastSent
+            if late { traceOnce("remote_pong_late") }
+            if now >= nextRTTTrace {
+                trace("remote_rtt_ms",ms:elapsed)
+                nextRTTTrace = now + 10_000
+            }
         case "end": hostEnded(event.reason)
         case "fallback": if event.format == "jpeg-v1" && video != nil { fallback(notify:false) }
         default: break
@@ -571,18 +690,36 @@ final class Viewer: Identifiable {
             if remaining <= 0 { turnExpired(); return }
             turnSeconds = remaining
         }
-        if stage != .ended && now - lastVerified > 13_000 {
-            stop("无法继续验证设备授权，请检查网络后重试。")
-            return
-        }
+        guard stage != .ended, authorizationFresh(now) else { return }
         if stage == .active {
-            guard now - lastReceived <= 10_000, line?.isOpen == true else { stop("连接已中断"); return }
+            if now - openedAt >= 6_000 && !traced.contains("remote_display") {
+                if video == nil && !traced.contains("remote_first_piece") { traceOnce("remote_no_piece") }
+                traceOnce("remote_no_screen")
+            }
+            guard line?.isOpen == true else {
+                trace("remote_channel_lost")
+                stop("远控通道已关闭，请重新连接")
+                return
+            }
+            guard now - lastReceived <= RemoteHeartbeat.timeout else {
+                trace("remote_heartbeat_lost")
+                stop("主机心跳超时，请重新连接")
+                return
+            }
+            if viaTURN && now - openedAt >= 18_000 && !traced.contains("remote_display") {
+                trace("remote_screen_timeout")
+                stop("TURN 已连接，但未收到可显示的主机画面，请重试")
+                return
+            }
             if line?.unstable == true {
                 if interruption == 0 {
                     interruption = now
                     signalInterrupted()
                 }
-                if now - interruption > 3_000 { stop("连接中断，请重新发起远程桌面。") }
+                if now - interruption > 3_000 {
+                    trace("remote_ice_lost")
+                    stop("网络连接中断，请重新发起远程桌面。")
+                }
                 return
             }
             if interruption != 0 {
@@ -591,13 +728,11 @@ final class Viewer: Identifiable {
                 command(["t":"focus","active":false])
                 if video != nil { command(["t":"idr"]); lastIDR = now }
             }
-            if now - lastPing >= 2_000 {
-                lastPing = now
-                command(["t":"ping", "n":now])
-            }
+            ping(now)
             if let video {
                 let samples = video.decodedFrames
                 if samples > sampleCount {
+                    traceOnce("remote_display")
                     frames += Int(samples - sampleCount)
                     sampleCount = samples
                     lastVideo = now
@@ -610,6 +745,13 @@ final class Viewer: Identifiable {
             }
             if now - lastStats >= 1_000 {
                 fps = Int((Double(frames * 1000) / Double(now - lastStats)).rounded())
+                sampleFrames += frames
+                if now - sampleStart >= 10_000 {
+                    let average = Double(sampleFrames) * 1000 / Double(now - sampleStart)
+                    trace("remote_fps", ms:Int(average.rounded()))
+                    sampleStart = now
+                    sampleFrames = 0
+                }
                 if video != nil { reportVideo(frames) }
                 frames = 0
                 lastStats = now
@@ -621,6 +763,7 @@ final class Viewer: Identifiable {
                 if stage == .requesting { stop("等待授权超时") }
                 else if viaHome { tryTURN(homeFailure) }
                 else if viaTURN {
+                    trace("remote_turn_timeout")
                     trace("remote_turn_fail")
                     stop(homeFailure + " TURN 中转连接超时。")
                 }
@@ -640,7 +783,10 @@ final class Viewer: Identifiable {
             } else {
                 try line.send(data, on: motion ? .pointer : .control)
             }
-        } catch { stop("连接已中断") }
+        } catch {
+            trace("remote_send_fail")
+            stop("远控指令发送失败，请重新连接")
+        }
     }
 
     func focus() {

@@ -66,7 +66,7 @@ final class PaCoreHTTPS: NSObject, ControlTransport, SmallFileTransport, URLSess
     let origin: PaCoreOrigin
     private let session: URLSession
 
-    init(origin: PaCoreOrigin) {
+    init(origin: PaCoreOrigin, remoteChecks: Bool = false) {
         self.origin = origin
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
@@ -74,9 +74,9 @@ final class PaCoreHTTPS: NSObject, ControlTransport, SmallFileTransport, URLSess
         config.urlCredentialStorage = nil
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 50
-        config.httpMaximumConnectionsPerHost = 5
+        config.timeoutIntervalForRequest = remoteChecks ? 3 : 30
+        config.timeoutIntervalForResource = remoteChecks ? 3.5 : 50
+        config.httpMaximumConnectionsPerHost = remoteChecks ? 1 : 5
         session = URLSession(configuration: config)
         super.init()
     }
@@ -238,6 +238,13 @@ struct API: Sendable {
     }
 
     func me() async throws -> Account { try await call("GET", "/auth/me") }
+
+    // One reusable, short-deadline session per viewer. Authorization checks
+    // must not queue behind long polling, transfers or ICE signaling.
+    func remoteAuthorization() -> API {
+        guard let http = transport as? PaCoreHTTPS else { return self }
+        return API(PaCoreHTTPS(origin: http.origin, remoteChecks: true), token: token)
+    }
     func logout() async throws { try await action("/auth/logout", Empty()) }
     func heartbeat(fileDirect: Bool = false, historyDirect: Bool = false) async throws {
         var features = ["chat","files","remote-viewer-v1"]

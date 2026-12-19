@@ -77,6 +77,17 @@ private func testBridgeContinuation() async throws {
 }
 
 func testRemoteFallbacks() async throws {
+    try testRemoteHeartbeat()
+    var timing = ICEOfferTiming()
+    try expect(!timing.ready(elapsed:0, usable:false))
+    try expect(!timing.ready(elapsed:100, usable:true))
+    try expect(!timing.ready(elapsed:449, usable:true))
+    try expect(timing.ready(elapsed:450, usable:true))
+    try expect(!timing.ready(elapsed:999, usable:false))
+    for code in ["remote_heartbeat_lost", "remote_turn_relay", "remote_display", "remote_first_piece",
+                 "remote_first_frame", "remote_pong_late", "remote_auth_timeout", "remote_channel_lost"] {
+        try expect(DiagnosticEvent(code, 983, 1)?.ms == 983)
+    }
     try expect(DiagnosticEvent("filename.txt", 42, 1) == nil)
     try expect(DiagnosticEvent("remote_offer", 0, 0) == nil)
     try expect(DiagnosticEvent("archive_connected", Int.max, 1)?.ms == 900_000)
@@ -97,6 +108,10 @@ func testRemoteFallbacks() async throws {
     let offer = fixtureSDP + "relay\r\n"
     let answer = fixtureSDP + "srflx\r\n"
     try expect(try attempt.request().turn == true)
+    try expect(try attempt.request().diagnosticSeconds == nil)
+    try expect(try attempt.request(diagnosticSeconds:900).diagnosticSeconds == 900)
+    try expect(try attempt.request(diagnosticSeconds:901).diagnosticSeconds == nil)
+    try expect(try attempt.request(diagnosticSeconds:-1).diagnosticSeconds == nil)
     try reject { _ = try attempt.selectTURN(offer) }
     _ = try inbound(RemoteSignal(id:grant,from:pc.id,to:phone.id,sid:sid,t:"accept",
                                  control:false,format:"jpeg-v1",trickle:true,home:true,turn:true))
