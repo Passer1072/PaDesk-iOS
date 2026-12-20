@@ -57,6 +57,7 @@ private actor DotFixture: ControlTransport {
             return try json(["messages":[message],"more":false])
         case "GET /padot/tasks/t1": return try json(task(1,status:"failed"))
         case "POST /padot/messages":
+            try expect(data?["gmail_binding_id"] == nil)
             if posts.count < 2 {
                 try expect(data?["task_id"] as? String == "t3" && data?["project_id"] == nil)
                 try expect(data?["text"] as? String == "补充")
@@ -86,6 +87,7 @@ private actor DotFixture: ControlTransport {
 
 @MainActor
 func testPaDot(_ root: URL) async throws {
+    try await testDotMail()
     let fixture = DotFixture()
     let api = try API(fixture).authenticated(fixture.token)
     let session = DotSession(api:api)

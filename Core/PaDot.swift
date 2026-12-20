@@ -219,10 +219,11 @@ struct DotMessage: Decodable, Identifiable {
     let task_id, role, content: String
     var task: DotTask
 }
-private struct DotPost: Encodable {
+struct DotPost: Encodable {
     let client_id, text: String
     let task_id, project_id: String?
     let reference: DotReference?
+    let gmail_binding_id: String?
 }
 
 extension API {
@@ -308,12 +309,44 @@ final class DotSession {
     var text = ""
     var reply: DotMessage?
     var project: DotProject?
-    var reference: DotReference? { didSet { retry = nil } }
+    var reference: DotReference? { didSet { retry = nil; mailStaged = false; mailBinding = nil } }
+    private var mailBinding: String?
+    private(set) var mailStaged = false
+    private(set) var active = true
+    private let owner = UUID()
     private var cursor = 0
     private var retry: DotPost?
     private var requested = false
 
     init(api: API) { self.api = api }
+
+    var mailDraft: DotMailDraft? {
+        guard active, !sending, retry == nil, reference == nil, reply == nil, project == nil else { return nil }
+        return DotMailDraft(owner:owner,text:text,reply:reply?.id,project:project?.id)
+    }
+    func invalidate() {
+        active = false
+        reference = nil
+        text = ""
+        reply = nil
+        project = nil
+    }
+    func clearMail() {
+        if mailStaged { reference = nil }
+    }
+    func currentMail(_ status: DotMailStatus) -> Bool {
+        !mailStaged || (status.usable && status.binding_id == mailBinding)
+    }
+    func stageMail(_ preview: DotMailPreview, draft: DotMailDraft) async throws {
+        let busy = PaError.invalid("草稿已更改或存在待发资料，请处理后重新选择")
+        guard mailDraft == draft else { throw busy }
+        let status = try await api.gmailStatus()
+        guard mailDraft == draft else { throw busy }
+        guard status.usable, status.binding_id == preview.bindingID else { throw PaError.api(409,"gmail") }
+        reference = preview.reference
+        mailStaged = true
+        mailBinding = preview.bindingID
+    }
 
     // Copy only the user's text to a fresh draft. Never replay metadata, files or a failed post.
     func reedit(_ task: String) throws {
@@ -327,17 +360,36 @@ final class DotSession {
     func submit() async throws {
         struct Reply: Decodable { let task_id: String }
         let body = text.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !sending, !body.isEmpty else { return }
+        guard active, !sending, !body.isEmpty else { return }
         guard body.utf8.count <= 16000 else { throw PaError.invalid("任务内容超过 16000 字节，请分段发送") }
         sending = true
         defer { sending = false }
         let task = try reply.map { try dotID($0.task_id) }
         let projectID = try task == nil ? project.map { try dotID($0.id) } : nil
+        if mailStaged {
+            guard task == nil, projectID == nil else { throw PaError.invalid("邮件仅可用于独立的新任务") }
+            let selected = reference
+            let status = try await api.gmailStatus()
+            guard currentMail(status) else {
+                clearMail()
+                throw PaError.invalid("Gmail 授权已变更，任务未发送，请重新选择邮件")
+            }
+            guard active, mailStaged, reference == selected, reply?.task_id == task, project?.id == projectID,
+                  text.trimmingCharacters(in:.whitespacesAndNewlines) == body else {
+                throw PaError.invalid("草稿已更改，任务未发送")
+            }
+        }
         if retry?.text != body || retry?.task_id != task || retry?.project_id != projectID {
-            retry = DotPost(client_id:Wire.id(),text:body,task_id:task,project_id:projectID,reference:reference)
+            retry = DotPost(client_id:Wire.id(),text:body,task_id:task,project_id:projectID,reference:reference,
+                            gmail_binding_id:mailStaged ? mailBinding : nil)
         }
         guard let post = retry else { return }
-        let replyID: Reply = try await api.post("/padot/messages", post)
+        let replyID: Reply
+        do { replyID = try await api.post("/padot/messages", post) }
+        catch PaError.api(409,_) where mailStaged {
+            clearMail()
+            throw PaError.invalid("授权或任务状态已变更，请刷新并重新选择邮件")
+        }
         _ = try dotID(replyID.task_id)
         reference = nil
         if text.trimmingCharacters(in:.whitespacesAndNewlines) == body && reply?.task_id == task && project?.id == projectID {
@@ -368,6 +420,7 @@ final class DotSession {
         return p
     }
     func refresh(force: Bool = true, earlier: Bool = false) async {
+        guard active else { return }
         guard !loading else { requested = requested || force; return }
         loading = true
         defer { loading = false }

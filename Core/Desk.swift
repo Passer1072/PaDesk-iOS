@@ -263,6 +263,7 @@ final class Desk {
     }
     func shutdown() {
         stopped = true
+        padot?.invalidate()
         for write in targetWrites.values { write.cancel() }
         pause()
         queue.shutdown()

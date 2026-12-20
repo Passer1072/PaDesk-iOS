@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum DotPanel: String, Identifiable {
-    case choices, usage, schedules
+    case choices, usage, schedules, services, email
     var id: String { rawValue }
 }
 
@@ -121,6 +121,7 @@ struct DotDock: View {
                 LazyVStack(alignment:.leading,spacing:0) {
                     if tab == .preferences {
                         option("模型与预设","slider.horizontal.3",.choices)
+                        option("服务授权","person.badge.key",.services)
                         option("用量与并发","gauge.with.dots.needle.33percent",.usage)
                         option("定时任务","calendar.badge.clock",.schedules)
                     } else { entries }

@@ -83,6 +83,7 @@ struct PaDotRoom: View {
                 Menu {
                     Button("刷新任务",systemImage:"arrow.clockwise") { Task { await model.refresh() } }
                     Button("模型与预设",systemImage:"slider.horizontal.3") { panel = .choices }
+                    Button("服务授权",systemImage:"person.badge.key") { panel = .services }
                     Button("用量与并发",systemImage:"gauge.with.dots.needle.33percent") { panel = .usage }
                     Button("定时任务",systemImage:"calendar.badge.clock") { panel = .schedules }
                 } label: { Image(systemName:"ellipsis.circle").iconButton("PaDot 操作") }
@@ -95,6 +96,12 @@ struct PaDotRoom: View {
                     case .choices: DotPreferenceView(model:model)
                     case .usage: DotUsageView(api:model.api)
                     case .schedules: DotScheduleView(api:model.api,projects:model.projects)
+                    case .services,.email:
+                        DotGmailPanel(model:model,pick:item == .email) {
+                            compactOpen = false
+                            panel = nil
+                            focused = true
+                        }.id(ObjectIdentifier(model))
                     }
                 }
                 .navigationBarTitleDisplayMode(.inline)
@@ -248,7 +255,8 @@ struct PaDotRoom: View {
                 Text(verbatim:DotTask.label(task.status)).font(.subheadline.bold())
                     .foregroundStyle(task.status == "done" ? style.good : style.accent)
                 Spacer(minLength:2)
-                Button("补充") { model.project = nil; model.reply = message; focused = true }.frame(minHeight:44)
+                Button("补充") { model.project = nil; model.reply = message; focused = true }
+                    .frame(minHeight:44).disabled(model.mailStaged || model.sending)
                 if model.index.prompts[task.id] != nil {
                     Button("重新编辑") {
                         do { try model.reedit(task.id); focused = true }
@@ -351,7 +359,7 @@ struct PaDotRoom: View {
             }
             if let ref = model.reference {
                 HStack {
-                    Image(systemName:"paperclip")
+                    Image(systemName:model.mailStaged ? "envelope" : "paperclip")
                     Text(verbatim:"仅本次 · " + ref.name).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength:2)
                     Button { model.reference = nil } label: { Image(systemName:"xmark").iconButton("移除参考资料") }
@@ -363,6 +371,9 @@ struct PaDotRoom: View {
                     Button { choosingReference = true } label: { Image(systemName:"paperclip").iconButton("添加参考资料") }
                         .disabled(busy || model.sending)
                         .accessibilityHint("仅本次任务使用，支持最多 32000 字节的 UTF-8 文本、Markdown 或 CSV")
+                    Button { focused = false; panel = .email } label: {
+                        Image(systemName:"envelope").iconButton("从 Gmail 选择邮件")
+                    }.disabled(busy || choosingReference || model.sending)
                 }
                 if !model.projects.isEmpty && model.reply == nil {
                     Menu {
@@ -372,6 +383,7 @@ struct PaDotRoom: View {
                             }
                         }
                     } label: { Image(systemName:"folder").iconButton("关联项目") }
+                        .disabled(model.mailStaged || model.sending)
                 }
                 TextField(model.reply == nil ? "交给 PaDot…" : "补充这项任务…",text:$model.text,axis:.vertical)
                     .lineLimit(1...(height == .compact ? 2 : 5)).focused($focused)
