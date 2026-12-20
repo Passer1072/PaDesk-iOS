@@ -1,0 +1,130 @@
+import Foundation
+
+private actor DotFixture: ControlTransport {
+    var calls: [String] = []
+    var posts: [Data] = []
+    var stage = 0
+    let token = String(repeating:"a",count:64)
+    func send(method: String,path: String,token: String?,body: Data?) async throws -> (Int,Data) {
+        try expect(token == self.token && path.hasPrefix("/padot/"))
+        calls.append(method + " " + path)
+        func json(_ value: Any) throws -> (Int,Data) {
+            (200,try JSONSerialization.data(withJSONObject:value))
+        }
+        func task(_ id: Int, status: String = "done") -> [String:Any] {
+            ["id":"t\(id)","status":status,"result":"","children":[],"artifacts":[]]
+        }
+        func row(_ id: Int, status: String = "done") -> [String:Any] {
+            ["id":id,"task_id":"t\(id)","role":"user","created_at":id,"content":"任务 \(id)","task":task(id,status:status)]
+        }
+        let data = try body.map { try JSONSerialization.jsonObject(with:$0) as? [String:Any] } ?? nil
+        switch method + " " + path {
+        case "GET /padot/projects":
+            return try json(["projects":[["id":"p","name":"草稿","mode":"manual","share_summary":false]]])
+        case "GET /padot/profile","PATCH /padot/profile":
+            if method == "PATCH" {
+                try expect(data?["revision"] as? Int == 1 && data?["manual_model"] as? String == "")
+            }
+            return try json(["revision":method == "PATCH" ? 2 : 1,"model":"a","effort":"low","provider":"test","preset":"p",
+                             "manual_model":"override","manual_effort":"high","presets":[["id":"p","name":"日常"]]])
+        case "GET /padot/events?after=0": return try json(["cursor":1,"events":[]])
+        case "GET /padot/events?after=1": return try json(["cursor":2,"events":[["task_id":"t1","status":"cancelled"]]])
+        case "GET /padot/events?after=2": return try json(["cursor":2,"events":[]])
+        case "GET /padot/messages?limit=40":
+            stage += 1
+            return try json(["messages":stage == 1 ? [row(2),row(3)] : [row(3),row(4)],"more":true])
+        case "GET /padot/messages?limit=40&before=2":
+            return try json(["messages":[row(1,status:"running")],"more":false])
+        case "GET /padot/tasks/t1": return try json(task(1,status:"cancelled"))
+        case "POST /padot/messages":
+            if posts.count < 2 {
+                try expect(data?["task_id"] as? String == "t3" && data?["project_id"] == nil)
+                try expect(data?["text"] as? String == "补充")
+                try expect(data?["reference"] as? [String:String] == ["name":"资料.md","text":"一份参考\n"])
+            } else {
+                try expect(data?["project_id"] as? String == "p" && data?["task_id"] == nil)
+                try expect(data?["reference"] == nil)
+            }
+            guard let body else { throw PaError.mismatch }
+            posts.append(body)
+            if posts.count == 1 { throw PaError.timedOut }
+            return try json(["task_id":"t4"])
+        case "POST /padot/approvals/a/decision":
+            try expect(data?["allow"] as? Bool == false)
+        case "GET /padot/artifacts/f": return try json(["name":"a.txt","data":"dGVzdA=="])
+        case "POST /padot/schedules":
+            try expect(data?["interval_seconds"] as? Int == 300 && data?["timezone"] != nil)
+            try expect(data?["project_id"] as? String == "p")
+            return try json(["id":"s"])
+        case "PATCH /padot/schedules/s": try expect(data?["enabled"] as? Bool == false)
+        case "POST /padot/tasks/t1/cancel","POST /padot/tasks/t1/resume","DELETE /padot/artifacts/f": break
+        default: throw PaError.mismatch
+        }
+        return try json(["ok":true])
+    }
+}
+
+@MainActor
+func testPaDot(_ root: URL) async throws {
+    let fixture = DotFixture()
+    let api = try API(fixture).authenticated(fixture.token)
+    let session = DotSession(api:api)
+    await session.refresh()
+    try expect(session.messages.map(\.id) == [2,3] && session.more)
+    await session.refresh(earlier:true)
+    try expect(!session.more && session.messages.map(\.id) == [1,2,3])
+    await session.refresh(force:false)
+    try expect(session.messages.map(\.id) == [1,2,3,4] && !session.more)
+    try expect(session.messages[0].task.status == "cancelled")
+    session.reply = session.messages[2]
+    session.text = "补充"
+    let fileURL = root.appendingPathComponent("资料.md")
+    try Data("\u{FEFF}一份参考\n".utf8).write(to:fileURL)
+    session.reference = try await DotReference.load(fileURL)
+    try Data("后来的修改".utf8).write(to:fileURL)
+    try expect(session.reference?.text == "一份参考\n")
+    let link = root.appendingPathComponent("链接.txt")
+    try FileManager.default.createSymbolicLink(at:link,withDestinationURL:fileURL)
+    do { _ = try await DotReference.load(link); throw PaError.mismatch } catch PaError.noAccess {}
+    let boundary = try DotReference(name:"样例.CSV",data:Data(repeating:65,count:32_000))
+    try expect(boundary.text.utf8.count == 32_000)
+    for name in ["../a.md","目录\\a.txt","图片.png",".隐私.txt"," 空格.md",String(repeating:"字",count:60)+".txt"] {
+        try reject { _ = try DotReference(name:name,data:Data([65])) }
+    }
+    for data in [Data(),Data([32]),Data([0]),Data([0xFF]),Data(repeating:65,count:32_001)] {
+        try reject { _ = try DotReference(name:"a.txt",data:data) }
+    }
+    do { try await session.submit(); throw PaError.mismatch } catch PaError.timedOut {}
+    try expect(session.text == "补充" && session.reply?.task_id == "t3" && session.reference != nil)
+    try await session.submit()
+    let posts = await fixture.posts
+    let ids = try posts.map { (try JSONSerialization.jsonObject(with:$0) as? [String:Any])?["client_id"] as? String ?? "" }
+    try expect(ids.count == 2 && Wire.validID(ids[0]) && ids[0] == ids[1])
+    try expect(session.text.isEmpty && session.reply == nil && session.notice == nil && session.reference == nil)
+    session.project = session.projects.first
+    try expect(session.project?.caption == "草稿 · 逐次审批")
+    session.text = "项目任务"
+    try await session.submit()
+    try expect(session.project == nil && session.text.isEmpty)
+    guard let profile = session.profile else { throw PaError.mismatch }
+    try expect(profile.caption == "日常 · override")
+    var choices = DotChoices(profile)
+    choices.selectPreset("other")
+    try expect(choices.manual_effort.isEmpty && choices.manual_model.isEmpty)
+    try await session.save(choices)
+    try expect(session.profile?.revision == 2)
+    try await api.dotDecide("a",allow:false)
+    try await api.dotRun("t1",resume:true)
+    try await api.dotRun("t1",resume:false)
+    try await api.dotSchedule(text:"定时",at:Wire.now+600,interval:300,project:"p")
+    try await api.dotChange("s",enabled:false)
+    let file = DotArtifact(id:"f",name:"a.txt",size:4)
+    let bytes = try await api.dotArtifact(file)
+    try expect(bytes == Data("test".utf8))
+    try await api.dotRemove(file)
+    let count = await fixture.calls.count
+    do { try await api.dotRun("../tasks/t1",resume:true); throw PaError.disconnected } catch PaError.mismatch {}
+    let after = await fixture.calls.count
+    try expect(after == count)
+    print("PASS PaDot paging + progress + one-task UTF-8 reference + retry identity + profile + control + schedules + artifacts")
+}

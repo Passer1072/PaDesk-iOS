@@ -1,0 +1,324 @@
+import Foundation
+import Observation
+
+private func dotID(_ value: String) throws -> String {
+    guard (1...128).contains(value.utf8.count),
+          value.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 })
+    else { throw PaError.mismatch }
+    return value
+}
+
+struct DotProfile: Decodable {
+    struct Preset: Decodable, Identifiable {
+        let id, name: String
+        let model, effort: String?
+    }
+    let revision: Int
+    let provider, model, effort, preset, manual_model, manual_effort: String
+    let presets: [Preset]
+    var caption: String {
+        let selected = presets.first { $0.id == preset }
+        let current = [manual_model, selected?.model ?? "", model].first { !$0.isEmpty } ?? model
+        return "\(selected?.name ?? "预设") · \(current)"
+    }
+}
+struct DotChoices: Encodable {
+    let revision: Int
+    var preset, manual_model, manual_effort: String
+    init(_ p: DotProfile) {
+        revision = p.revision
+        preset = p.preset
+        manual_model = p.manual_model
+        manual_effort = p.manual_effort
+    }
+    mutating func selectPreset(_ id: String) {
+        guard id != preset else { return }
+        preset = id
+        manual_model = ""
+        manual_effort = ""
+    }
+}
+struct DotModels: Decodable {
+    struct Model: Decodable, Identifiable { let id, provider: String }
+    let models: [Model]
+}
+struct DotUsage: Decodable {
+    let spent_micros, reserved_micros, monthly_micros, running, queued, concurrency: Int
+}
+struct DotSchedule: Decodable, Identifiable {
+    let id, text, timezone: String
+    let next_at, interval_seconds: Int
+    let enabled: Bool
+}
+struct DotProject: Decodable, Identifiable {
+    let id, name, mode: String
+    let share_summary: Bool
+    var caption: String {
+        let policy = mode == "manual" ? "逐次审批" : mode == "auto" ? "自动审批" : "不审批"
+        return name + " · " + policy + (share_summary ? " · 分享摘要" : "")
+    }
+}
+struct DotArtifact: Decodable, Identifiable {
+    let id, name: String
+    let size: Int
+}
+struct DotApproval: Decodable { let id, summary: String }
+struct DotReference: Encodable, Equatable {
+    let name, text: String
+
+    init(name: String, data: Data) throws {
+        guard name.utf8.count <= 180, Paths.safeName(name), !name.hasPrefix("."),
+              name == name.trimmingCharacters(in:.whitespacesAndNewlines),
+              [".txt",".md",".csv"].contains(where:{ name.lowercased().hasSuffix($0) }) else {
+            throw PaError.invalid("请选择文件名不超过 180 字节的 .txt、.md 或 .csv 文件")
+        }
+        guard data.count <= 32_000 else { throw PaError.invalid("参考资料不能超过 32,000 字节") }
+        let bytes = data.starts(with:[239,187,191]) ? data.dropFirst(3) : data
+        guard let text = String(data:bytes,encoding:.utf8), !text.contains("\0"),
+              !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+            throw PaError.invalid("请选择非空的 UTF-8 文本文件")
+        }
+        self.name = name
+        self.text = text
+    }
+
+    static func load(_ url: URL) async throws -> DotReference {
+        var result: DotReference?
+        try Paths.walk(url) { name,file,size in
+            guard let file else { throw PaError.noAccess }
+            guard size <= 32_000 else { throw PaError.invalid("参考资料不能超过 32,000 字节") }
+            var data = Data()
+            while data.count < size, let part = try file.read(upToCount:size - data.count), !part.isEmpty {
+                data.append(part)
+            }
+            guard data.count == size else { throw PaError.noAccess }
+            result = try DotReference(name:name,data:data)
+        }
+        guard let result else { throw PaError.noAccess }
+        return result
+    }
+}
+struct DotTask: Decodable, Identifiable {
+    struct Child: Decodable, Identifiable {
+        let id, status, result: String
+    }
+    let id, status, result: String
+    let artifacts: [DotArtifact]
+    let approval: DotApproval?
+    let reference_name: String?
+    let children: [Child]
+    var finished: Bool { ["done","cancelled","failed","partial","uncertain"].contains(status) }
+    static func label(_ status: String) -> String {
+        switch status {
+        case "queued": return "排队中"
+        case "running": return "执行中"
+        case "executing": return "电脑执行中"
+        case "waiting_children": return "等待子代理"
+        case "waiting_approval": return "等待审批"
+        case "waiting_device": return "等待设备"
+        case "paused": return "已暂停"
+        case "uncertain": return "执行结果待核实"
+        case "done": return "已完成"
+        case "cancelled": return "已取消"
+        case "partial": return "部分完成"
+        case "failed": return "执行失败"
+        default: return "状态未知"
+        }
+    }
+}
+struct DotMessage: Decodable, Identifiable {
+    let id, created_at: Int
+    let task_id, role, content: String
+    var task: DotTask
+}
+private struct DotPost: Encodable {
+    let client_id, text: String
+    let task_id, project_id: String?
+    let reference: DotReference?
+}
+
+extension API {
+    private func dotPatch<P: Encodable, T: Decodable>(_ path: String, _ payload: P) async throws -> T {
+        try await call("PATCH", "/padot/" + path, JSONEncoder().encode(payload))
+    }
+    func dotProfile() async throws -> DotProfile { try await call("GET","/padot/profile") }
+    func dotModels() async throws -> DotModels { try await call("GET","/padot/models") }
+    func dotUsage() async throws -> DotUsage { try await call("GET","/padot/usage") }
+    func dotSave(_ value: DotChoices) async throws -> DotProfile { try await dotPatch("profile", value) }
+
+    func dotArtifact(_ item: DotArtifact) async throws -> Data {
+        struct File: Decodable { let data: String }
+        let file: File = try await call("GET","/padot/artifacts/\(dotID(item.id))")
+        return try Wire.b64(file.data, length:item.size)
+    }
+    private func dotDelete(_ collection: String, _ id: String) async throws {
+        let reply: ActionOK = try await call("DELETE","/padot/\(collection)/\(dotID(id))")
+        guard reply.ok else { throw PaError.mismatch }
+    }
+    func dotRemove(_ item: DotArtifact) async throws { try await dotDelete("artifacts",item.id) }
+    func dotRemove(_ item: DotSchedule) async throws { try await dotDelete("schedules",item.id) }
+    func dotDecide(_ id: String, allow: Bool) async throws {
+        try await action("/padot/approvals/\(dotID(id))/decision", ["allow":allow])
+    }
+    func dotRun(_ id: String, resume: Bool) async throws {
+        try await action("/padot/tasks/\(dotID(id))/" + (resume ? "resume" : "cancel"), [String:String]())
+    }
+    func dotSchedules() async throws -> [DotSchedule] {
+        struct List: Decodable { let schedules: [DotSchedule] }
+        let list: List = try await call("GET","/padot/schedules")
+        return list.schedules
+    }
+    func dotSchedule(text: String, at: Int, interval: Int, project: String? = nil) async throws {
+        struct New: Encodable {
+            let text, timezone: String
+            let next_at, interval_seconds: Int
+            let project_id: String?
+        }
+        let task = text.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !task.isEmpty, at > Wire.now, interval == 0 || interval >= 300 else {
+            throw PaError.invalid("请填写任务和未来时间，重复间隔至少 5 分钟")
+        }
+        guard task.utf8.count <= 16000 else { throw PaError.invalid("任务内容超过 16000 字节，请分段发送") }
+        struct Created: Decodable { let id: String }
+        let created: Created = try await post("/padot/schedules", New(text:task,timezone:TimeZone.current.identifier,
+                                                                   next_at:at,interval_seconds:interval,
+                                                                   project_id:try project.map(dotID)))
+        _ = try dotID(created.id)
+    }
+    func dotChange(_ id: String, enabled: Bool, at: Int? = nil) async throws {
+        struct Change: Encodable { let enabled: Bool; let next_at: Int? }
+        if let at, at <= Wire.now { throw PaError.invalid("请选择未来时间") }
+        let reply: ActionOK = try await dotPatch("schedules/\(dotID(id))", Change(enabled:enabled,next_at:at))
+        guard reply.ok else { throw PaError.mismatch }
+    }
+}
+
+// A separate account timeline. No friend selection, receipts, history sync or signaling.
+@MainActor @Observable
+final class DotSession {
+    private struct Page: Decodable { let messages: [DotMessage]; let more: Bool }
+    private struct Changes: Decodable {
+        struct Change: Decodable { let task_id, status: String }
+        let cursor: Int
+        let events: [Change]
+    }
+    let api: API
+    private(set) var messages: [DotMessage] = []
+    private(set) var more = false
+    private(set) var loaded = false
+    private(set) var sending = false
+    private(set) var loading = false
+    private(set) var profile: DotProfile?
+    private(set) var projects: [DotProject] = []
+    private(set) var notice: String?
+    var text = ""
+    var reply: DotMessage?
+    var project: DotProject?
+    var reference: DotReference? { didSet { retry = nil } }
+    private var cursor = 0
+    private var retry: DotPost?
+    private var requested = false
+
+    init(api: API) { self.api = api }
+
+    func submit() async throws {
+        struct Reply: Decodable { let task_id: String }
+        let body = text.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !sending, !body.isEmpty else { return }
+        guard body.utf8.count <= 16000 else { throw PaError.invalid("任务内容超过 16000 字节，请分段发送") }
+        sending = true
+        defer { sending = false }
+        let task = try reply.map { try dotID($0.task_id) }
+        let projectID = try task == nil ? project.map { try dotID($0.id) } : nil
+        if retry?.text != body || retry?.task_id != task || retry?.project_id != projectID {
+            retry = DotPost(client_id:Wire.id(),text:body,task_id:task,project_id:projectID,reference:reference)
+        }
+        guard let post = retry else { return }
+        let replyID: Reply = try await api.post("/padot/messages", post)
+        _ = try dotID(replyID.task_id)
+        reference = nil
+        if text.trimmingCharacters(in:.whitespacesAndNewlines) == body && reply?.task_id == task && project?.id == projectID {
+            text = ""
+            reply = nil
+            project = nil
+        }
+        await refresh()
+    }
+
+    func save(_ value: DotChoices) async throws {
+        let updated = try await api.dotSave(value)
+        adopt(updated)
+    }
+    private func adopt(_ p: DotProfile) {
+        if p.revision >= (profile?.revision ?? 0) { profile = p }
+    }
+    private func page(before: Int? = nil) async throws -> Page {
+        let path = "/padot/messages?limit=40" + (before.map { "&before=\($0)" } ?? "")
+        let p: Page = try await api.call("GET",path)
+        var previous = 0
+        for m in p.messages {
+            guard m.id > previous, m.id < (before ?? .max), m.task_id == m.task.id,
+                  m.role == "user" || m.role == "assistant" else { throw PaError.mismatch }
+            previous = m.id
+        }
+        guard !p.more || !p.messages.isEmpty else { throw PaError.mismatch }
+        return p
+    }
+    func refresh(force: Bool = true, earlier: Bool = false) async {
+        guard !loading else { requested = requested || force; return }
+        loading = true
+        defer { loading = false }
+        do {
+            if earlier, more, let first = messages.first?.id {
+                let p = try await page(before:first)
+                messages.insert(contentsOf:p.messages, at:0)
+                more = p.more
+            } else {
+                try await update(force:force || !loaded || notice != nil)
+            }
+            while requested {
+                requested = false
+                try await update(force:true)
+            }
+            notice = nil
+        } catch {
+            if !Task.isCancelled { notice = error.localizedDescription }
+        }
+    }
+    private func update(force: Bool) async throws {
+        let changes: Changes = try await api.call("GET","/padot/events?after=\(cursor)")
+        if force || changes.events.contains(where: { $0.status == "projects" }) {
+            struct Projects: Decodable { let projects: [DotProject] }
+            let result: Projects = try await api.call("GET","/padot/projects")
+            projects = result.projects
+        }
+        if force || changes.events.contains(where: { $0.status == "profile" }) {
+            adopt(try await api.dotProfile())
+        }
+        let changed = Set(changes.events.map(\.task_id).filter { !$0.isEmpty })
+        if force || !changed.isEmpty {
+            var p = try await page()
+            var latest = p.messages
+            while let last = messages.last, p.more, let first = latest.first, first.id > last.id {
+                p = try await page(before:first.id)
+                latest.insert(contentsOf:p.messages,at:0)
+            }
+            var tasks = Dictionary(latest.map { ($0.task_id,$0.task) }, uniquingKeysWith:{ _, new in new })
+            var retained = Array(messages.prefix { $0.id < (latest.first?.id ?? 0) })
+            for i in retained.indices {
+                let task = retained[i].task
+                if let current = tasks[task.id] { retained[i].task = current; continue }
+                guard changed.contains(task.id) || (!task.finished &&
+                      (force || task.children.contains { changed.contains($0.id) })) else { continue }
+                let current: DotTask = try await api.call("GET","/padot/tasks/\(dotID(task.id))")
+                guard current.id == task.id else { throw PaError.mismatch }
+                tasks[task.id] = current
+                retained[i].task = current
+            }
+            if retained.isEmpty { more = p.more }
+            messages = retained + latest
+            loaded = true
+        }
+        cursor = changes.cursor
+    }
+}

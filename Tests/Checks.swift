@@ -204,6 +204,7 @@ struct Checks {
                 try await testComposer(root)
                 try await testSmallFallback(root)
                 try await testFriends(root)
+                try await testPaDot(root)
                 print("PASS account friends + stale replies + coalesced selections + device events + legacy local targets")
                 let chat = CleanupSelection.scope(.chat).confirmationText(count: 4, bytes: 1048581)
                 try expect(chat.contains("单独上传的文件保留") && chat.contains("1048581 字节") && chat.contains("4 项"))

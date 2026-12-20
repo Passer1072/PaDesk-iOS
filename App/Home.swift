@@ -7,6 +7,7 @@ struct Home: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.deskStyle) private var style
     @State private var tab = Page.conversations
+    @State private var showingDot = false
     @State private var inbox: ImportBatch?
     @State private var inboxCount = 0
     @State private var quota = false
@@ -15,8 +16,8 @@ struct Home: View {
         @Bindable var access = access
         @Bindable var desk = desk
         TabView(selection: $tab) {
-            Conversations(desk: desk, inboxCount: inboxCount) { readInbox(open: true) }
-                .safeAreaInset(edge: .bottom) { if style.floatingTab && desk.selectedPeer == nil { Color.clear.frame(height: 76) } }
+            Conversations(desk: desk, showingDot: $showingDot, inboxCount: inboxCount) { readInbox(open: true) }
+                .safeAreaInset(edge: .bottom) { if style.floatingTab && desk.selectedPeer == nil && !showingDot { Color.clear.frame(height: 76) } }
                 .toolbar(style.floatingTab ? .hidden : .visible, for: .tabBar)
                 .tabItem { Label("会话",systemImage:"bubble.left.and.bubble.right") }
                 .badge(desk.threads.reduce(0) { $0 + max(0,$1.unread) })
@@ -47,7 +48,7 @@ struct Home: View {
             if style.floatingTab {
                 FloatingTabBar(
                     selection: $tab,
-                    hidden: desk.selectedPeer != nil,
+                    hidden: desk.selectedPeer != nil || showingDot,
                     unread: desk.threads.reduce(0) { $0 + max(0, $1.unread) },
                     activeJobs: desk.queue.jobs.filter(\.attention).count,
                     approvals: desk.approvals.count
@@ -64,6 +65,7 @@ struct Home: View {
         .onChange(of: desk.queue.quotaFull) { _, full in if full { quota = true } }
         .alert("云盘空间不足", isPresented: $quota) {
             Button("管理云盘") {
+                showingDot = false
                 desk.closeHistory()
                 desk.queue.quotaFull = false
                 tab = .drive
@@ -84,6 +86,7 @@ struct Home: View {
 
 private struct Conversations: View {
     let desk: Desk
+    @Binding var showingDot: Bool
     let inboxCount: Int
     let showInbox: () -> Void
     @Environment(\.deskStyle) private var style
@@ -111,6 +114,18 @@ private struct Conversations: View {
         let threads = Dictionary(desk.threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         NavigationStack {
             List {
+                if let padot = desk.padot, term.isEmpty || "PaDot".localizedCaseInsensitiveContains(term) {
+                    Button { showingDot = true } label: {
+                        HStack(spacing: 12) {
+                            DotMark()
+                            VStack(alignment: .leading, spacing: 4) {
+                                titleLine("PaDot", pinned: true, unread: 0)
+                                Text(verbatim: padot.profile?.caption ?? "个人助手")
+                                    .lineLimit(1).font(.subheadline).foregroundStyle(style.muted)
+                            }
+                        }.frame(maxWidth:.infinity, minHeight:54, alignment:.leading).contentShape(Rectangle())
+                    }.buttonStyle(.plain).listRowBackground(style.cardHi).accessibilityIdentifier("padot")
+                }
                 if let status = desk.status {
                     StatusLine(message: status) { Task { await desk.refresh() } }.listRowBackground(style.card)
                 }
@@ -126,7 +141,8 @@ private struct Conversations: View {
                         Button("添加好友") { invite = true }.buttonStyle(.bordered)
                     }.listRowBackground(Color.clear)
                 }
-                if desk.ready && !term.isEmpty && devices.isEmpty && !all.isEmpty {
+                if desk.ready && !term.isEmpty && devices.isEmpty && !all.isEmpty &&
+                   (desk.padot == nil || !"PaDot".localizedCaseInsensitiveContains(term)) {
                     ContentUnavailableView.search(text:term).listRowBackground(Color.clear)
                 }
                 if !own.isEmpty {
@@ -170,6 +186,9 @@ private struct Conversations: View {
                 if let history = desk.history {
                     Chat(desk: desk, model: history).id(history.peer.id)
                 }
+            }
+            .navigationDestination(isPresented: $showingDot) {
+                if let padot = desk.padot { PaDotRoom(model: padot) }
             }
             .sheet(isPresented: $invite) { Invitations(desk: desk) }
             .sheet(item: $details) { DeviceDetails(desk: desk, device: $0) }

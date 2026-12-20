@@ -81,6 +81,7 @@ struct User: Codable, Equatable, Identifiable {
     var chat_paused: Bool?
     var small_file_bytes: Int?
     var transfer_offers: Int?
+    var padot_v1: Int?
 }
 
 struct Device: Codable, Equatable, Identifiable {

@@ -68,6 +68,7 @@ final class Desk {
     private(set) var me: Device
     private(set) var user: User
     let api: API
+    let padot: DotSession?
     let identity: Identity
     let vault: LocalVault
     let queue: TransferQueue
@@ -121,6 +122,7 @@ final class Desk {
         unlock = account.unlock
         user = account.user
         self.api = api
+        padot = account.user.padot_v1 == 1 && account.device.active ? DotSession(api:api) : nil
         self.identity = identity
         self.vault = vault
         historySync = HistorySync(api: api, store:vault.chats)
