@@ -96,6 +96,8 @@ final class Desk {
     @ObservationIgnored var signal: ((Event) async -> Void)?
     @ObservationIgnored var controlInterrupted: (() -> Void)?
     @ObservationIgnored var verifyRemote: (([String:Device]) -> Void)?
+    typealias RosterReceiver = @MainActor ([Device]) -> Void
+    @ObservationIgnored var beginRemoteRoster: (@MainActor () -> RosterReceiver?)?
     @ObservationIgnored private var foreground = false
     @ObservationIgnored private var stopped = false
     @ObservationIgnored private var trust = LocalTrust()
@@ -275,6 +277,7 @@ final class Desk {
         invalidated = nil
         signal = nil
         verifyRemote = nil
+        beginRemoteRoster = nil
         controlInterrupted = nil
     }
 
@@ -324,6 +327,8 @@ final class Desk {
         let task = Task { @MainActor [weak self] in
             guard let self, !stopped else { return }
             friendTargets.beginRead()
+            // Bind this response to the viewer present when the GET starts.
+            let receiveRoster = beginRemoteRoster?()
             let list = try await api.devices()
             try Task.checkCancellation()
             guard !stopped else { return }
@@ -349,6 +354,7 @@ final class Desk {
             queue.devices(devices)
             if let selectedPeer, devices[selectedPeer]?.active != true { closeHistory() }
             verifyRemote?(devices)
+            receiveRoster?(list)
             await syncDrive()
             if let history, historySync.enabled,
                devices.values.contains(where: { DirectHistory.eligible($0,me:self.me) && !historyOnline.contains($0.id) }) {

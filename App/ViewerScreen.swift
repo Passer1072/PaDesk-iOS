@@ -68,7 +68,7 @@ struct ViewerScreen: View {
                                 Button("返回会话",action:exit).buttonStyle(.bordered)
                             } else {
                                 ProgressView()
-                                Text(viewer.stage == .requesting ? "等待主机批准 · \(viewer.seconds) 秒" :
+                                Text(viewer.stage == .requesting ? "正在核验设备授权 · \(viewer.seconds) 秒" :
                                      "\(viewer.connectingHint) · \(viewer.seconds) 秒")
                             }
                         }

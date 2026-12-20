@@ -121,7 +121,7 @@ final class PaCoreHTTPS: NSObject, ControlTransport, SmallFileTransport, URLSess
     private let authorizationMetrics: RemoteAuthorization.MetricsSink?
     private let leaseMetrics: RemoteAuthorization.MetricsSink?
 
-    init(origin: PaCoreOrigin, remoteChecks: Bool = false,
+    init(origin: PaCoreOrigin, remoteChecks: Bool = false, replyPolling: Bool = false,
          authorizationMetrics: RemoteAuthorization.MetricsSink? = nil,
          leaseMetrics: RemoteAuthorization.MetricsSink? = nil) {
         self.origin = origin
@@ -135,7 +135,12 @@ final class PaCoreHTTPS: NSObject, ControlTransport, SmallFileTransport, URLSess
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = remoteChecks ? Double(RemoteAuthorization.requestMS) / 1000 : 30
         config.timeoutIntervalForResource = remoteChecks ? Double(RemoteAuthorization.resourceMS) / 1000 : 50
-        config.httpMaximumConnectionsPerHost = remoteChecks ? 1 : 5
+        if replyPolling {
+            // The short signaling poll has its own pool and timing budget.
+            config.timeoutIntervalForRequest = 4.25
+            config.timeoutIntervalForResource = 4.5
+        }
+        config.httpMaximumConnectionsPerHost = remoteChecks || replyPolling ? 1 : 5
         session = URLSession(configuration: config)
         super.init()
     }
@@ -329,8 +334,13 @@ struct API: Sendable {
         return API(PaCoreHTTPS(origin:http.origin,leaseMetrics:metrics),token:token)
     }
 
-    // Each call creates a separate session. Never share the authorization
-    // connection with event polling, file transfers or signaling.
+    func remoteReplySession() -> API {
+        guard let http = transport as? PaCoreHTTPS else { return self }
+        return API(PaCoreHTTPS(origin:http.origin,replyPolling:true),token:token)
+    }
+
+    // The primary identity check has a dedicated connection. A slow primary
+    // can overlap one fresh roster read on the signed-in Desk connection.
     func remoteCheckSession(authorizationMetrics: RemoteAuthorization.MetricsSink? = nil) -> API {
         guard let http = transport as? PaCoreHTTPS else { return self }
         return API(PaCoreHTTPS(origin: http.origin, remoteChecks: true,
@@ -346,6 +356,19 @@ struct API: Sendable {
     func devices() async throws -> [Device] {
         let page: DevicePage = try await call("GET", "/devices")
         return page.devices
+    }
+    func remoteRoster() async throws -> [Device] {
+        try await withThrowingTaskGroup(of: [Device].self) { group in
+            group.addTask { try await self.devices() }
+            group.addTask {
+                try await Task.sleep(for: .milliseconds(RemoteAuthorization.resourceMS))
+                throw PaError.timedOut
+            }
+            // Cancel this one read, never the shared Desk session.
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else { throw CancellationError() }
+            return result
+        }
     }
     enum Decision: String { case approve, revoke, logout }
     func decide(_ id: String, _ decision: Decision) async throws {

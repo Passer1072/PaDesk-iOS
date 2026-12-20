@@ -226,14 +226,27 @@ struct RemoteFrame: Sendable {
 struct FrameAssembler {
     static let fragment = 16_360
     private struct Partial {
-        let number, width, height, stamp, count, first: Int
+        let number, width, height, stamp, count, first, budget: Int
         var bytes: Data
         var seen: Set<Int> = []
     }
     private var pending: [Int: Partial] = [:]
     private(set) var latest = 0
+    private var expiredThrough = 0
+    private var startedCount = 0
+    private(set) var assembledCount = 0
+    // Also count partials still waiting for a fragment when the session ends.
+    var incompleteIfStopped: Int { startedCount - assembledCount }
 
-    mutating func ingest(_ packet: Data, now: Int) -> RemoteFrame? {
+    // Leave room for an ACK within the sender's six-second maximum. Pin
+    // the budget to the first piece so duplicates cannot extend a frame.
+    private static func budget(_ relayRTT: Int?) -> Int {
+        guard let relayRTT else { return 800 }
+        guard (1...4_500).contains(relayRTT) else { return 4_500 }
+        return min(4_500, max(2_000, 2 * relayRTT + 450))
+    }
+
+    mutating func ingest(_ packet: Data, now: Int, relayRTT: Int? = nil) -> RemoteFrame? {
         guard (25...16_384).contains(packet.count), packet.starts(with: [80,68,74,49]) else { return nil }
         func field(_ offset: Int, _ size: Int = 4) -> Int {
             let first = packet.startIndex + offset
@@ -245,14 +258,21 @@ struct FrameAssembler {
               (1...1_048_576).contains(total), count == (total + Self.fragment - 1) / Self.fragment,
               index < count, packet.count == 24 + min(Self.fragment, total - index * Self.fragment)
         else { return nil }
-        pending = pending.filter { now - $0.value.first <= 800 }
+        for (number, frame) in pending where now - frame.first > frame.budget {
+            pending.removeValue(forKey: number)
+            expiredThrough = max(expiredThrough, number)
+        }
         if pending[n] == nil {
+            // A late duplicate must not restart a discarded relay frame.
+            guard relayRTT == nil || n > expiredThrough else { return nil }
             if pending.count >= 2, let oldest = pending.keys.min() {
                 guard n > oldest else { return nil }
                 pending.removeValue(forKey: oldest)
+                expiredThrough = max(expiredThrough, oldest)
             }
+            startedCount += 1
             pending[n] = Partial(number: n, width: w, height: h, stamp: stamp, count: count,
-                                 first: now, bytes: Data(count: total))
+                                 first: now, budget: Self.budget(relayRTT), bytes: Data(count: total))
         }
         guard var frame = pending.removeValue(forKey: n) else { return nil }
         guard frame.width == w, frame.height == h, frame.stamp == stamp, frame.count == count,
@@ -266,8 +286,44 @@ struct FrameAssembler {
             return nil
         }
         latest = n
+        assembledCount += 1
         pending = pending.filter { $0.key > n }
         return RemoteFrame(number: n, width: w, height: h, jpeg: frame.bytes)
+    }
+}
+
+/// TURN-only aggregate diagnostics. No payloads, screen contents, or peer
+/// addresses. Receiving screen data never refreshes the control heartbeat.
+struct RemoteRelayCounters {
+    var pingTx = 0, pingRx = 0, pongRx = 0
+    var decodeFailures = 0, ackSent = 0
+    private var pieces = 0, assembled = 0, partials = 0, displayed = 0
+    private var lastPiece: Int?, lastDisplay: Int?
+
+    mutating func piece(at now: Int, assembled: Int, partials: Int) {
+        pieces += 1
+        lastPiece = now
+        self.assembled = assembled
+        self.partials = partials
+    }
+
+    mutating func display(at now: Int) {
+        displayed += 1
+        lastDisplay = now
+    }
+
+    func events(now: Int, lastHeartbeat: Int) -> [(String, Int)] {
+        var samples = [
+            ("remote_ping_tx_count", pingTx), ("remote_ping_rx_count", pingRx),
+            ("remote_pong_rx_count", pongRx), ("remote_piece_count", pieces),
+            ("remote_assembled_count", assembled), ("remote_partial_drop_count", partials),
+            ("remote_decode_fail_count", decodeFailures), ("remote_display_count", displayed),
+            ("remote_frame_ack_count", ackSent)
+        ]
+        if pingRx > 0 || pongRx > 0 { samples.append(("remote_heartbeat_age_ms", now - lastHeartbeat)) }
+        if let lastPiece { samples.append(("remote_piece_age_ms", now - lastPiece)) }
+        if let lastDisplay { samples.append(("remote_display_age_ms", now - lastDisplay)) }
+        return samples
     }
 }
 

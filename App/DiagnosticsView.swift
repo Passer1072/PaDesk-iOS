@@ -22,8 +22,20 @@ struct DiagnosticsView: View {
                         ))
                         .disabled(!mode.canTestTURN(peer: pc.id))
                         .accessibilityIdentifier("diagnostics.nextTURNTest")
-                        Help("下次仅测试 TURN", "仅对这台电脑的下一次远控生效，仍需电脑同意。跳过直连和家庭网桥，单独测试 Cloudflare TURN。之后自动恢复正常选路。")
+                        Help("下次仅测试 TURN", "仅对下一次远控生效。仍需通过主机授权核验，测试后恢复自动选路。")
                             .buttonStyle(.borderless)
+                    }
+                    if mode.turnTestPending {
+                        Picker("中继线路", selection: Binding(
+                            get: { mode.testPath },
+                            set: { mode.setTestPath($0,peer:pc.id,until:until) }
+                        )) {
+                            ForEach(TURNProbePath.allCases, id:\.self) { path in
+                                Text(path.rawValue).tag(path)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .accessibilityIdentifier("diagnostics.turnTransport")
                     }
                     Button("检测服务和网桥") { mode.check(desk) }
                     Button("停止回传",role:.destructive) { mode.stop() }

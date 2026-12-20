@@ -54,13 +54,18 @@ final class Viewer: Identifiable {
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private var negotiation: Task<Void, Never>?
     @ObservationIgnored private var reader: Task<Void, Never>?
-    @ObservationIgnored private var sessionGuard: Task<Void, Never>?
+    @ObservationIgnored private var checks: [RemoteAuthorization.Lane:Task<Void,Never>] = [:]
+    @ObservationIgnored private var accountAPI: API?
+    @ObservationIgnored private var accountExpiry: Int?
+    @ObservationIgnored private var authorizationMetrics: RemoteAuthorization.MetricsSink?
+    @ObservationIgnored private var nextAuthSample = 0
     @ObservationIgnored private var replies: Task<Void, Never>?
     @ObservationIgnored private var approvalSequence = 0
     @ObservationIgnored private var preparedLease: Task<RemoteTURN, Error>?
     @ObservationIgnored private var leaseRequestedAt = 0
     @ObservationIgnored private var leaseReady = false
     @ObservationIgnored private var turnTest = false
+    @ObservationIgnored private var testPath: TURNProbePath = .automatic
     @ObservationIgnored private var homeStarted = 0
     @ObservationIgnored private var homeAnswered = false
     @ObservationIgnored private var trickle: Task<Void, Never>?
@@ -76,7 +81,7 @@ final class Viewer: Identifiable {
     @ObservationIgnored private var turnExpiresAt = 0
     @ObservationIgnored private let began = monotonicMS()
     @ObservationIgnored private var interruption = 0
-    @ObservationIgnored private var lastVerified = monotonicMS()
+    @ObservationIgnored private var authorization = RemoteAuthorization(start:monotonicMS())
     @ObservationIgnored private var lastCounters = VideoCounters()
     @ObservationIgnored private var pollingStats = false
     private(set) var jitter = 0
@@ -93,6 +98,7 @@ final class Viewer: Identifiable {
     @ObservationIgnored private var deadline = monotonicMS() + 45_000
     @ObservationIgnored private var lastReceived = 0
     @ObservationIgnored private var heartbeat = RemoteHeartbeat()
+    @ObservationIgnored private var relayCounters: RemoteRelayCounters?
     @ObservationIgnored private var traced: Set<String> = []
     @ObservationIgnored private var diagnostics: (@MainActor (String,Int) -> Void)?
     @ObservationIgnored private var nextRTTTrace = 0
@@ -136,8 +142,14 @@ final class Viewer: Identifiable {
         guard timer == nil, stage == .requesting else { return }
         diagnostics = desk.diagnostics.viewerTrace(peer:peer.id,sid:handshake.sid)
         trace("remote_start")
+        let pendingPath = desk.diagnostics.testPath
         turnTest = desk.diagnostics.consumeTURNTest(peer:peer.id)
-        if turnTest { trace("remote_turn_test") }
+        if turnTest {
+            testPath = pendingPath
+            trace("remote_turn_test")
+            if testPath == .tls443 { trace("remote_turn_test_tls443") }
+            if testPath == .udp { trace("remote_turn_test_udp") }
+        }
         negotiation = Task { [weak self] in
             guard let self else { return }
             do {
@@ -168,69 +180,117 @@ final class Viewer: Identifiable {
                 for (event, ms) in timing.events(first:first) { self.trace(event, ms:ms) }
             }
         } else { measurements = nil }
-        let source = desk.api
-        sessionGuard = Task { [weak self] in
-            var verification = source.remoteCheckSession(authorizationMetrics:measurements)
-            var schedule = RemoteAuthorization()
-            var nextSample = 0
-            var expires: Int?
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(schedule.waitMS)) } catch { return }
-                guard let self, stage != .ended else { return }
-                let started = monotonicMS()
-                guard authorizationFresh(started) else { return }
-                if schedule.failures > 0 { trace("remote_auth_retry") }
-                else if started >= nextSample { trace("remote_auth_start") }
-                if schedule.rebuild {
-                    verification = source.remoteCheckSession(authorizationMetrics:measurements)
+        authorizationMetrics = measurements
+        checkIfDue(monotonicMS())
+    }
+
+    // The timer and both completions are isolated to MainActor. A slow
+    // /auth/me never blocks the roster lane, and denial always wins even
+    // when another request has already succeeded.
+    private func checkIfDue(_ now: Int) {
+        guard stage != .ended, let lane = authorization.due(now) else { return }
+        if authorization.failures > 0 { trace("remote_auth_retry") }
+        if lane == .account {
+            if now >= nextAuthSample { trace("remote_auth_start") }
+            if accountAPI == nil {
+                accountAPI = desk.api.remoteCheckSession(authorizationMetrics: authorizationMetrics)
+                if authorization.failures > 0 {
                     traced.remove("authMetrics")
                     trace("remote_auth_rebuild")
                 }
-                do {
-                    if schedule.useDevices {
-                        trace("remote_auth_devices")
-                        let devices = try await verification.devices()
-                        guard !Task.isCancelled, stage != .ended else { return }
-                        try RemoteAuthorization.verifyDevices(devices, user:desk.user, viewer:handshake.me,
-                                                             host:peer, publicKey:desk.identity.publicKey, expires:expires)
-                    } else {
-                        let account = try await verification.me()
-                        guard !Task.isCancelled, stage != .ended else { return }
-                        try RemoteAuthorization.verifyAccount(account, user:desk.user, viewer:handshake.me,
-                                                              identity:desk.identity)
-                        expires = account.expires_at
-                    }
-                    let now = monotonicMS()
-                    // An in-flight reply after expiry cannot renew authorization,
-                    // even if it reaches the main actor before the next tick.
-                    guard authorizationFresh(now) else { return }
-                    if schedule.useDevices { trace("remote_auth_devices_ok") }
-                    if schedule.failures > 0 || started >= nextSample || now - started >= 2_000 {
-                        trace("remote_auth_ms", ms:now - started)
-                        nextSample = now + 30_000
-                    }
-                    schedule = RemoteAuthorization()
-                    lastVerified = now
-                    if interruption == 0 { recovering = false }
-                } catch {
-                    if Task.isCancelled || stage == .ended { return }
-                    let failure = RemoteAuthorization.Failure(error)
-                    trace(failure.rawValue)
-                    guard schedule.retry(failure) else {
-                        stop(failure == .tls ? "无法验证 PaCore 安全连接" : "设备授权已失效")
-                        return
-                    }
-                    guard authorizationFresh(monotonicMS()) else { return }
-                    signalInterrupted()
+            }
+        } else {
+            trace("remote_auth_devices")
+            if checks[.account] != nil { trace("remote_auth_parallel") }
+        }
+        let api = lane == .account ? (accountAPI ?? desk.api) : desk.api
+        checks[lane] = Task { [weak self] in
+            do {
+                try Task.checkCancellation()
+                switch lane {
+                case .account:
+                    let account = try await api.me()
+                    guard !Task.isCancelled, let self, stage != .ended else { return }
+                    try RemoteAuthorization.verifyAccount(account,user:desk.user,viewer:handshake.me,
+                                                          identity:desk.identity)
+                    accountExpiry = account.expires_at
+                    finishCheck(lane,started:now)
+                case .devices:
+                    let devices = try await api.remoteRoster()
+                    guard !Task.isCancelled, let self, stage != .ended else { return }
+                    try verifyRoster(devices)
+                    finishCheck(lane,started:now)
                 }
+            } catch {
+                guard !Task.isCancelled, let self, stage != .ended else { return }
+                let failure = RemoteAuthorization.Failure(error)
+                if lane == .account && [.timeout,.lost,.dns,.connect,.network].contains(failure) {
+                    accountAPI = nil
+                }
+                finishCheck(lane,started:now,failure:failure)
             }
         }
     }
 
+    private func verifyRoster(_ devices: [Device]) throws {
+        try RemoteAuthorization.verifyDevices(devices,user:desk.user,viewer:handshake.me,
+                                             host:peer,publicKey:desk.identity.publicKey,expires:accountExpiry)
+    }
+
+    // Called only for a new authenticated response whose request began
+    // during this Viewer. check(_:) may be passed cached peers and cannot renew.
+    func acceptRoster(_ devices: [Device], started: Int) {
+        guard stage != .ended, started >= began else { return }
+        do {
+            try verifyRoster(devices)
+            finishCheck(nil,started:started)
+        } catch {
+            finishCheck(nil,started:started,failure:.invalid)
+        }
+    }
+
+    private func finishCheck(_ lane: RemoteAuthorization.Lane?, started: Int,
+                             failure: RemoteAuthorization.Failure? = nil) {
+        guard stage != .ended else { return }
+        if let lane { checks[lane] = nil }
+        let now = monotonicMS()
+        if let failure { trace(failure.rawValue) }
+        let retry = authorization.failures > 0
+        switch authorization.complete(lane,started:started,now:now,failure:failure) {
+        case .verified:
+            if lane == .devices {
+                trace("remote_auth_devices_ok")
+                trace("remote_auth_parallel_ok")
+                trace("remote_auth_parallel_ms",ms:now-started)
+            } else if lane == nil {
+                trace("remote_auth_roster_ok")
+            }
+            if retry || started >= nextAuthSample || now - started >= 2_000 {
+                trace("remote_auth_ms",ms:now-started)
+                nextAuthSample = now + 30_000
+            }
+            if interruption == 0 { recovering = false }
+        case .retry:
+            signalInterrupted()
+        case .obsolete:
+            traceOnce("remote_auth_obsolete")
+        case .denied:
+            stop(failure == .tls ? "无法验证 PaCore 安全连接" : "设备授权或身份校验未通过，远控已停止。")
+        case .expired:
+            _ = authorizationFresh(now)
+        }
+    }
+
     private func authorizationFresh(_ now: Int) -> Bool {
-        guard RemoteAuthorization.isFresh(since:lastVerified, at:now) else {
+        if let expiry = accountExpiry, expiry <= Wire.now {
+            trace("remote_auth_invalid")
+            stop("登录已到期，请重新登录。")
+            return false
+        }
+        guard RemoteAuthorization.isFresh(since:authorization.lastVerified, at:now) else {
+            trace("remote_auth_age_ms", ms:now - authorization.lastVerified)
             trace("remote_auth_timeout")
-            stop("无法继续验证设备授权，请检查网络后重试。")
+            stop("13 秒内未能从 PaCore 复核设备，远控已安全停止。请检查网络后重试。")
             return false
         }
         return true
@@ -263,7 +323,7 @@ final class Viewer: Identifiable {
         guard approvalSequence > 0 else { return }
         replies?.cancel()
         var feed = RemoteReplies(cursor:approvalSequence,host:peer.id,viewer:desk.me.id)
-        let api = desk.api.remoteCheckSession()
+        let api = desk.api.remoteReplySession()
         replies = Task { [weak self] in
             while !Task.isCancelled {
                 do {
@@ -570,10 +630,15 @@ final class Viewer: Identifiable {
         negotiation = Task { [weak self] in
             guard let self else { return }
             do {
-                let lease = try await request.value
+                let original = try await request.value
                 try Task.checkCancellation()
                 guard stage == .connecting, viaTURN else { return }
                 preparedLease = nil
+                guard let lease = try testPath.selecting(original) else {
+                    trace("remote_turn_test_unavailable")
+                    stop("本次凭据未提供所选的 TURN 测试线路。")
+                    return
+                }
                 turnSeconds = try lease.lifetime()
                 trace("remote_turn_lease")
                 if lease.urls.contains(where:{ $0.hasPrefix("turn:") }) { trace("remote_turn_config_udp") }
@@ -582,7 +647,7 @@ final class Viewer: Identifiable {
                 turnExpiresAt = lease.expires_at - 5
                 guard monotonicMS() < turnUntil else { turnExpired(); return }
                 deadline = min(turnUntil, monotonicMS() + 18_000)
-                connectingHint = "正在连接 Cloudflare TURN"
+                connectingHint = testPath == .automatic ? "正在连接 Cloudflare TURN" : "正在测试 TURN " + testPath.rawValue
                 var measure: (@MainActor @Sendable (String,Int) -> Void)?
                 if diagnostics != nil && desk.diagnostics.remaining(for:peer.id) > 0 {
                     measure = { [weak self] code,value in self?.trace(code,ms:value) }
@@ -675,6 +740,7 @@ final class Viewer: Identifiable {
         sampleStart = openedAt
         lastStats = openedAt
         lastReceived = openedAt
+        if viaTURN && diagnostics != nil { relayCounters = RemoteRelayCounters() }
     }
 
     private func ping(_ now: Int) {
@@ -682,6 +748,7 @@ final class Viewer: Identifiable {
         command(["t":"ping","n":now])
         guard stage == .active else { return }
         heartbeat.sent(now)
+        relayCounters?.pingTx += 1
         traceOnce("remote_ping_tx")
     }
     private func readHome(_ link: RTCLine, _ route: HomeRoute) {
@@ -787,8 +854,10 @@ final class Viewer: Identifiable {
     }
 
     private func listen(_ link: RTCLine) {
+        let relay = viaTURN, countRelay = relayCounters != nil
         reader = Task.detached(priority: .userInitiated) { [weak self] in
             var assembler = FrameAssembler()
+            var pathRTT = 0
             var receivedPiece = false, assembled = false, decodeFailed = false
             do {
                 for try await frame in link.frames {
@@ -796,16 +865,23 @@ final class Viewer: Identifiable {
                     switch frame.channel {
                     case .screen:
                         guard frame.binary else { throw PaError.mismatch }
+                        let arrived = monotonicMS()
                         if !receivedPiece {
                             receivedPiece = true
                             await self?.traceOnce("remote_first_piece")
                         }
-                        guard let packet = assembler.ingest(frame.data, now: monotonicMS()) else { continue }
+                        let packet = assembler.ingest(frame.data, now: arrived, relayRTT: relay ? pathRTT : nil)
+                        if countRelay {
+                            await self?.relayPiece(at: arrived, assembled: assembler.assembledCount,
+                                                   partials: assembler.incompleteIfStopped)
+                        }
+                        guard let packet else { continue }
                         if !assembled {
                             assembled = true
                             await self?.traceOnce("remote_first_frame")
                         }
                         guard let image = JPEG.decode(packet) else {
+                            if countRelay { await self?.relayDecodeFailed() }
                             if !decodeFailed {
                                 decodeFailed = true
                                 await self?.traceOnce("remote_decode_fail")
@@ -815,7 +891,7 @@ final class Viewer: Identifiable {
                         await self?.display(image, number: packet.number)
                     case .control:
                         guard !frame.binary, frame.data.count <= 4096 else { throw PaError.mismatch }
-                        try await self?.control(frame.data)
+                        pathRTT = try await self?.control(frame.data) ?? 0
                     default: throw PaError.mismatch
                     }
                 }
@@ -831,31 +907,42 @@ final class Viewer: Identifiable {
         }
     }
 
+    private func relayPiece(at now: Int, assembled: Int, partials: Int) {
+        relayCounters?.piece(at: now, assembled: assembled, partials: partials)
+    }
+    private func relayDecodeFailed() {
+        relayCounters?.decodeFailures += 1
+    }
     private func display(_ value: CGImage, number: Int) {
         guard stage == .active, video == nil else { return }
         image = value
         dimensions = CGSize(width:value.width,height:value.height)
         traceOnce("remote_display")
         frames += 1
+        relayCounters?.display(at: monotonicMS())
         command(["t":"frame", "n":number])
+        if stage == .active { relayCounters?.ackSent += 1 }
     }
-    private func control(_ packet: Data) throws {
+    @discardableResult
+    private func control(_ packet: Data) throws -> Int {
         struct Control: Decodable { let t: String; let n: Int?; let format: String?; let reason: String? }
         let event = try Wire.decode(Control.self, packet)
-        guard stage == .active else { return }
+        guard stage == .active else { return rtt }
         traceOnce("remote_control_rx")
         switch event.t {
         case "ping":
             guard let n = event.n else { throw PaError.mismatch }
             traceOnce("remote_ping_rx")
+            relayCounters?.pingRx += 1
             lastReceived = monotonicMS()
             command(["t":"pong", "n":n])
             if stage == .active { traceOnce("remote_pong_tx") }
         case "pong":
             let now = monotonicMS()
-            guard let n = event.n, let elapsed = heartbeat.acknowledge(n,now:now) else { return }
+            guard let n = event.n, let elapsed = heartbeat.acknowledge(n,now:now) else { return rtt }
             lastReceived = now
             rtt = elapsed
+            relayCounters?.pongRx += 1
             traceOnce("remote_pong_rx")
             let late = n != heartbeat.lastSent
             if late { traceOnce("remote_pong_late") }
@@ -867,6 +954,7 @@ final class Viewer: Identifiable {
         case "fallback": if event.format == "jpeg-v1" && video != nil { fallback(notify:false) }
         default: break
         }
+        return rtt
     }
     private func reportVideo(_ count: Int) {
         guard let link = line, video != nil, !pollingStats else { return }
@@ -896,6 +984,7 @@ final class Viewer: Identifiable {
             turnSeconds = remaining
         }
         guard stage != .ended, authorizationFresh(now) else { return }
+        checkIfDue(now)
         if stage == .active {
             if now - openedAt >= 6_000 && !traced.contains("remote_display") {
                 if video == nil && !traced.contains("remote_first_piece") { traceOnce("remote_no_piece") }
@@ -929,7 +1018,7 @@ final class Viewer: Identifiable {
             }
             if interruption != 0 {
                 interruption = 0
-                if now - lastVerified < 6_000 { recovering = false }
+                if now - authorization.lastVerified < 6_000 { recovering = false }
                 command(["t":"focus","active":false])
                 if video != nil { command(["t":"idr"]); lastIDR = now }
             }
@@ -1056,13 +1145,22 @@ final class Viewer: Identifiable {
         }
         stage = .ended
         if gatheringRelay { trace("remote_turn_gather_cut") }
+        if let counters = relayCounters {
+            relayCounters = nil
+            for (code, value) in counters.events(now: monotonicMS(), lastHeartbeat: lastReceived) {
+                trace(code, ms: value)
+            }
+        }
         trace("remote_end")
         diagnostics = nil
         self.reason = reason
         timer?.cancel()
         reader?.cancel()
         negotiation?.cancel()
-        sessionGuard?.cancel()
+        for task in checks.values { task.cancel() }
+        checks.removeAll()
+        accountAPI = nil
+        authorizationMetrics = nil
         replies?.cancel()
         preparedLease?.cancel()
         preparedLease = nil

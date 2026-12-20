@@ -3,17 +3,77 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// One request at a time. Even after two complete request timeouts the
-/// original 13 s deadline leaves 1.75 s for another check (before scheduling jitter).
+/// A slow cellular request must not monopolize the whole verification window.
+/// Only verified HTTPS responses can update the window. ICE, TURN, signaling,
+/// pongs and cached device lists are never authorization evidence.
 struct RemoteAuthorization {
     static let freshnessMS = 13_000
-    static let requestMS = 4_250
-    static let resourceMS = 4_500
-    private(set) var waitMS = 2_000
+    static let requestMS = 7_000
+    static let resourceMS = 7_500
+    enum Lane { case account, devices }
+    enum Decision { case verified, retry, obsolete, denied, expired }
+    private let began: Int
+    private(set) var lastVerified: Int
+    private var newestProof: Int
+    private var pending: [Lane:Int] = [:]
+    private var next: Int
+    private var quietUntil = 0
+    private var preferred = Lane.account
+    private var terminal: Decision?
     private(set) var failures = 0
-    private(set) var rebuild = false
-    private(set) var useDevices = false
-    private var replacements = 0
+    init(start: Int) {
+        began = start
+        lastVerified = start
+        newestProof = start - 1
+        next = start
+    }
+
+    mutating func due(_ now: Int) -> Lane? {
+        guard terminal == nil, Self.isFresh(since:lastVerified,at:now),
+              now >= next, now >= quietUntil, pending.count < 2 else { return nil }
+        let lane: Lane = pending[preferred] == nil ? preferred : (preferred == .account ? .devices : .account)
+        preferred = lane == .account ? .devices : .account
+        pending[lane] = now
+        // The second read uses the other connection pool. No extra request
+        // is sent when the first one finishes within the stagger.
+        next = now + 1_500
+        return lane
+    }
+
+    // nil lane is reserved for a newly fetched, separately verified device
+    // roster from the same signed-in Desk, never a cached dictionary.
+    mutating func complete(_ lane: Lane?, started: Int, now: Int, failure: Failure? = nil) -> Decision {
+        if let terminal { return terminal }
+        if let lane {
+            guard pending[lane] == started else { return .obsolete }
+            pending[lane] = nil
+        }
+        if failure == .invalid || failure == .tls {
+            terminal = .denied
+            return .denied
+        }
+        guard Self.isFresh(since:lastVerified,at:now) else {
+            terminal = .expired
+            return .expired
+        }
+        if failure == .rate { quietUntil = max(quietUntil, now + 3_000) }
+        guard started >= began, started > newestProof, started <= now else { return .obsolete }
+        if failure != nil {
+            failures += 1
+            let backoff = [250, 500, 1_000, 2_000][min(3,failures - 1)]
+            next = now + backoff
+            return .retry
+        }
+        guard now - started <= Self.resourceMS else { return .obsolete }
+        newestProof = started
+        // Keep the pre-existing maximum age contribution of an in-flight
+        // response even though a slow transport now has time to finish.
+        lastVerified = max(lastVerified, min(now, started + 4_500))
+        failures = 0
+        preferred = .account
+        next = now + 2_000
+        return .verified
+    }
 
     static func isFresh(since verified: Int, at now: Int) -> Bool {
         now >= verified && now - verified < freshnessMS
@@ -90,29 +150,6 @@ struct RemoteAuthorization {
         }
     }
 
-    /// Only transient failures retry. Rate limits keep at least the normal
-    /// cadence. Repeated fast failures back off until the independent deadline.
-    mutating func retry(_ failure: Failure) -> Bool {
-        guard failure != .invalid, failure != .tls else { return false }
-        failures += 1
-        // Replace at most two pools per window. Only the first replacement
-        // uses the independent active-session route. Never race two answers.
-        switch failure {
-        case .timeout, .lost, .dns, .connect, .network: rebuild = replacements < 2
-        default: rebuild = false
-        }
-        useDevices = rebuild && replacements == 0
-        if rebuild { replacements += 1 }
-        switch (failure, failures) {
-        case (.rate, _): waitMS = 3_000
-        case (.timeout, 1): waitMS = 100
-        case (.timeout, 2): waitMS = 150
-        case (_, 1): waitMS = 400
-        case (_, 2): waitMS = 800
-        default: waitMS = 2_000
-        }
-        return true
-    }
 }
 
 extension RemoteAuthorization {

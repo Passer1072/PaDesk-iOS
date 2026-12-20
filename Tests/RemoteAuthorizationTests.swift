@@ -12,29 +12,9 @@ func testRemoteAuthorization() throws {
     try expect(!RemoteAuthorization.isFresh(since:verified, at:40_389))
     try expect(!RemoteAuthorization.isFresh(since:verified, at:verified - 1))
 
-    var schedule = RemoteAuthorization()
-    try expect(RemoteAuthorization.requestMS > 4_000)
+    try expect(RemoteAuthorization.requestMS > 6_827)
     try expect(RemoteAuthorization.resourceMS >= RemoteAuthorization.requestMS)
-    let timeout = verified + schedule.waitMS + RemoteAuthorization.resourceMS
-    try expect(schedule.retry(.timeout))
-    let renewed = timeout + schedule.waitMS + RemoteAuthorization.resourceMS
-    try expect(RemoteAuthorization.isFresh(since:verified, at:renewed))
-
-    // Instant failures still allow recovery after the third error, with a
-    // bounded request count before the independent freshness guard expires.
-    schedule = RemoteAuthorization()
-    var next = verified + schedule.waitMS
-    while RemoteAuthorization.isFresh(since:verified, at:next) {
-        try expect(schedule.retry(.server))
-        try expect(schedule.waitMS >= 400 && schedule.failures <= 8)
-        next += schedule.waitMS
-    }
-    try expect(schedule.failures > 3)
-    try expect(schedule.retry(.rate) && schedule.waitMS >= 3_000)
-    for error in [PaError.api(401,"expired"), .api(403,"revoked"), .mismatch, .noAccess] {
-        try expect(Failure(error) == .invalid && !schedule.retry(Failure(error)))
-    }
-    try expect(!schedule.retry(Failure(URLError(.serverCertificateUntrusted))))
+    try expect(RemoteAuthorization.freshnessMS == 13_000)
     let events: [(Error, Failure)] = [
         (URLError(.timedOut), .timeout), (URLError(.cannotFindHost), .dns),
         (URLError(.notConnectedToInternet), .offline), (URLError(.networkConnectionLost), .lost),
@@ -46,9 +26,11 @@ func testRemoteAuthorization() throws {
         try expect(DiagnosticEvent(expected.rawValue, 100, 1) != nil)
     }
     try testCellularAuthorizationRetry()
+    try testAuthorizationOrdering()
+    try testAuthorizationLimits()
     try testDeviceAuthorization()
     try testAuthorizationMetrics()
-    print("PASS cellular authorization deadline, session rotation, device binding and network diagnostics")
+    print("PASS cellular authorization deadline, staggered checks, device binding and network diagnostics")
 }
 
 private func testCellularAuthorizationRetry() throws {
@@ -61,28 +43,112 @@ private func testCellularAuthorizationRetry() throws {
     let trace = Auth.Timing(total:4_252, reused:true, sendEnd:2, failed:true, timedOut:true)
     try expect(Dictionary(uniqueKeysWithValues:trace.events(first:false)) ==
                ["remote_auth_wait_ttfb":4_250, "remote_auth_reuse_total_ms":4_252])
-    var plan = Auth()
-    try expect(!plan.rebuild && !plan.useDevices)
-    var elapsed = plan.waitMS + trace.total
-    try expect(plan.retry(.timeout) && plan.rebuild && plan.useDevices)
-    elapsed += plan.waitMS + trace.total
-    try expect(plan.retry(.timeout) && plan.rebuild && !plan.useDevices)
-    elapsed += plan.waitMS
-    try expect(Auth.isFresh(since:verified, at:verified + elapsed + 1_935))
-    try expect(!Auth.isFresh(since:verified, at:verified + elapsed + Auth.resourceMS))
-    try expect(plan.retry(.lost) && !plan.rebuild && !plan.useDevices)
-    for failure in [Auth.Failure.timeout, .lost, .connect, .dns, .network] {
-        var fresh = Auth()
-        try expect(fresh.retry(failure) && fresh.rebuild && fresh.useDevices)
-        try expect(!fresh.retry(.invalid) && !fresh.retry(.tls))
-    }
-    for failure in [Auth.Failure.offline, .server, .rate, .http] {
-        var fresh = Auth()
-        try expect(fresh.retry(failure) && !fresh.rebuild && !fresh.useDevices)
+    // Cellular regressions 6d9df657 / ab8767d4: model a cold 6.827 s
+    // response and the same path when a second warm read finishes first.
+    var cold = Auth(start:0)
+    try expect(cold.due(0) == .account)
+    try expect(cold.due(1_499) == nil)
+    try expect(cold.due(1_500) == .devices)
+    try expect(cold.due(3_000) == nil && cold.due(6_826) == nil)
+    try expect(cold.complete(.account, started:0, now:6_827) == .verified)
+    try expect(cold.lastVerified == 4_500) // cap credit for time spent in flight
+    try expect(cold.complete(.devices, started:1_500, now:8_500, failure:.timeout) == .retry)
+    try expect(cold.lastVerified == 4_500)
+    try expect(cold.due(8_749) == nil && cold.due(8_750) == .account)
+    try expect(cold.complete(.account, started:8_750, now:9_250) == .verified)
+    try expect(cold.lastVerified == 9_250 && cold.failures == 0)
+
+    let lateResults: [Auth.Failure?] = [nil, .timeout, .lost]
+    for late in lateResults {
+        var warm = Auth(start:0)
+        try expect(warm.due(0) == .account && warm.due(1_500) == .devices)
+        try expect(warm.complete(.devices, started:1_500, now:1_880) == .verified)
+        try expect(warm.due(3_879) == nil && warm.due(3_880) == .devices)
+        try expect(warm.due(5_380) == nil)
+        try expect(warm.complete(.account, started:0, now:6_827, failure:late) == .obsolete)
+        try expect(warm.lastVerified == 1_880 && warm.failures == 0)
+        try expect(warm.complete(.devices, started:3_880, now:6_950) == .verified)
     }
     for code in ["remote_auth_rebuild", "remote_auth_devices", "remote_auth_devices_ok"] {
-        try expect(DiagnosticEvent(code, elapsed, 1) != nil)
+        try expect(DiagnosticEvent(code, 6_827, 1) != nil)
     }
+}
+
+private func testAuthorizationOrdering() throws {
+    typealias Auth = RemoteAuthorization
+    var plan = Auth(start:1_000)
+    try expect(plan.due(999) == nil && plan.due(1_000) == .account)
+    try expect(plan.complete(.account, started:1_000, now:1_220) == .verified)
+    try expect(plan.due(2_500) == nil && plan.due(3_220) == .account)
+    // A duplicate callback cannot remove the newer request in the same lane.
+    try expect(plan.complete(.account, started:1_000, now:3_300) == .obsolete)
+    try expect(plan.complete(.devices, started:3_220, now:3_301) == .obsolete)
+    try expect(plan.complete(.account, started:3_220, now:3_450) == .verified)
+    try expect(plan.lastVerified == 3_450)
+
+    // The foreground roster is independent. A pre-session snapshot,
+    // future timestamp, duplicate or over-age read cannot renew the lease.
+    try expect(plan.complete(nil, started:999, now:3_460) == .obsolete)
+    try expect(plan.complete(nil, started:3_461, now:3_460) == .obsolete)
+    try expect(plan.complete(nil, started:3_220, now:3_470) == .obsolete)
+    try expect(plan.complete(nil, started:3_500, now:11_001) == .obsolete)
+    try expect(plan.lastVerified == 3_450)
+    try expect(plan.due(11_010) == .account)
+    try expect(plan.complete(nil, started:11_100, now:11_300) == .verified)
+    try expect(plan.complete(.account, started:11_010, now:11_490) == .obsolete)
+    try expect(plan.complete(nil, started:11_100, now:12_300) == .obsolete)
+    try expect(plan.lastVerified == 11_300)
+
+    let denied: [Error] = [PaError.api(401,"expired"), PaError.api(403,"revoked"),
+                           PaError.mismatch, PaError.noAccess, URLError(.serverCertificateUntrusted),
+                           URLError(.secureConnectionFailed)]
+    for error in denied {
+        let failure = Auth.Failure(error)
+        try expect(failure == (error is URLError ? .tls : .invalid))
+        var session = Auth(start:0)
+        try expect(session.due(0) == .account && session.due(1_500) == .devices)
+        try expect(session.complete(.devices, started:1_500, now:1_800) == .verified)
+        // An older, still outstanding authoritative denial overrides success.
+        try expect(session.complete(.account, started:0, now:6_827, failure:failure) == .denied)
+        try expect(session.due(7_000) == nil)
+        try expect(session.complete(nil, started:7_000, now:7_200) == .denied)
+        try expect(session.lastVerified == 1_800)
+    }
+}
+
+private func testAuthorizationLimits() throws {
+    typealias Auth = RemoteAuthorization
+    var stalled = Auth(start:0)
+    try expect(stalled.due(0) == .account && stalled.due(1_500) == .devices)
+    try expect(stalled.due(6_999) == nil)
+    try expect(stalled.complete(.account, started:0, now:7_000, failure:.timeout) == .retry)
+    try expect(stalled.due(7_249) == nil && stalled.due(7_250) == .account)
+    try expect(stalled.complete(.devices, started:1_500, now:8_500, failure:.timeout) == .retry)
+    try expect(stalled.due(8_999) == nil && stalled.due(9_000) == .devices)
+    try expect(stalled.lastVerified == 0 && stalled.due(12_999) == nil)
+    try expect(stalled.complete(.account, started:7_250, now:13_000) == .expired)
+    try expect(stalled.complete(.devices, started:9_000, now:13_001) == .expired)
+    try expect(stalled.due(13_002) == nil && stalled.lastVerified == 0)
+
+    var limited = Auth(start:0)
+    try expect(limited.due(0) == .account && limited.due(1_500) == .devices)
+    try expect(limited.complete(.devices, started:1_500, now:1_700) == .verified)
+    try expect(limited.complete(.account, started:0, now:2_000, failure:.rate) == .obsolete)
+    try expect(limited.due(4_999) == nil && limited.due(5_000) == .account)
+    try expect(limited.complete(.account, started:5_000, now:5_100, failure:.rate) == .retry)
+    try expect(limited.due(8_099) == nil && limited.due(8_100) == .devices)
+    try expect(limited.lastVerified == 1_700)
+
+    // Even an instantaneous server error backs off, and cannot fund retries
+    // beyond the deadline. No sleeps or network access are used here.
+    var rapid = Auth(start:0)
+    var attempts = 0
+    for now in 0...13_000 {
+        guard let lane = rapid.due(now) else { continue }
+        attempts += 1
+        try expect(rapid.complete(lane, started:now, now:now, failure:.server) == .retry)
+    }
+    try expect(attempts == 9 && rapid.lastVerified == 0)
 }
 
 private func testDeviceAuthorization() throws {

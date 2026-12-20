@@ -173,6 +173,17 @@ final class Access {
         model.invalidated = { [weak self] in self?.signOut(expired: true) }
         model.signal = { [weak self] event in await self?.viewer?.receive(event) }
         model.verifyRemote = { [weak self] peers in self?.viewer?.check(peers) }
+        model.beginRemoteRoster = { [weak self, weak model] in
+            guard let self, let model, self.desk === model,
+                  let viewer = self.viewer, viewer.stage != .ended else { return nil }
+            // Same monotonic clock and units as Viewer, never the wall clock.
+            let started = Int(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+            return { [weak self, weak model, weak viewer] list in
+                guard let self, let model, let viewer, self.desk === model,
+                      self.viewer === viewer, viewer.stage != .ended else { return }
+                viewer.acceptRoster(list, started: started)
+            }
+        }
         model.controlInterrupted = { [weak self] in self?.viewer?.signalInterrupted() }
         pending = nil
         pendingUnlock = nil

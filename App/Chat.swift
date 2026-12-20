@@ -119,11 +119,11 @@ struct Chat: View {
         .sheet(isPresented:Binding(get:{ selectedForward != nil },set:{ if !$0 { selectedForward = nil } })) {
             if let selectedForward { ForwardPicker(desk:desk,content:selectedForward) }
         }
-        .confirmationDialog("申请共享 \(desk.display(peer)) 的主屏幕",isPresented:$choosingRemote,titleVisibility:.visible) {
+        .confirmationDialog("连接 \(desk.display(peer)) 的主屏幕",isPresented:$choosingRemote,titleVisibility:.visible) {
             Button("仅查看") { startRemote(false) }
-            Button("请求鼠标与键盘操作") { startRemote(true) }
+            Button("使用鼠标与键盘") { startRemote(true) }
             Button("取消",role:.cancel) {}
-        } message: { Text("每次均须由 Windows 主机批准。批准后将通过直连交换网络地址。") }
+        } message: { Text("同账号已授权设备可直接连接。旧版主机或启用逐次确认时，需在电脑上同意。直连会交换网络地址。") }
         .alert("撤回消息？",isPresented:Binding(get:{ pendingRetract != nil },set:{ if !$0 { pendingRetract = nil } }),
                presenting:pendingRetract) { row in
             Button("取消",role:.cancel) {}

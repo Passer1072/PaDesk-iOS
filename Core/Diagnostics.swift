@@ -9,7 +9,7 @@ struct DiagnosticEvent: Codable, Equatable {
     let run: String?
     var line: String {
         let prefix = run.map { "[\($0)] " } ?? ""
-        let unit = code == "remote_fps" ? " fps" : (code.hasSuffix("_code") ? "" : " ms")
+        let unit = code == "remote_fps" ? " fps" : (code.hasSuffix("_code") || code.hasSuffix("_count") ? "" : " ms")
         return "\(prefix)iOS #\(seq)  \(code)  ·  \(ms)\(unit)"
     }
 
@@ -44,6 +44,13 @@ struct DiagnosticEvent: Codable, Equatable {
         "remote_offer_sent", "remote_no_answer", "remote_ice_sent",
         "remote_ice_rx", "remote_ice_rx_end", "remote_ice_tx_end",
         "remote_auth_rebuild", "remote_auth_devices", "remote_auth_devices_ok",
+        "remote_auth_parallel", "remote_auth_parallel_ok", "remote_auth_parallel_ms",
+        "remote_auth_roster_ok", "remote_auth_obsolete", "remote_auth_age_ms",
+        "remote_turn_test_tls443", "remote_turn_test_udp", "remote_turn_test_unavailable",
+        "remote_ping_tx_count", "remote_ping_rx_count", "remote_pong_rx_count",
+        "remote_piece_count", "remote_assembled_count", "remote_partial_drop_count",
+        "remote_decode_fail_count", "remote_display_count", "remote_frame_ack_count",
+        "remote_heartbeat_age_ms", "remote_piece_age_ms", "remote_display_age_ms",
         "remote_turn_test", "remote_turn_handoff", "remote_turn_handoff_ok", "remote_handoff_failed",
         "remote_home_stalled", "remote_turn_pending", "remote_turn_prepared", "remote_turn_prepare_fail",
         "remote_lease_dns_ms", "remote_lease_connect_ms", "remote_lease_tls_ms", "remote_lease_ttfb_ms",
@@ -106,6 +113,30 @@ struct DiagnosticSignal: Encodable {
     let events: [DiagnosticEvent]
 }
 
+/// Restrict only the phone-to-relay transport for a single approved test.
+/// TURN over TLS still allocates a UDP relay address for the Windows peer.
+enum TURNProbePath: String, CaseIterable, Sendable {
+    case tls443 = "TLS 443"
+    case udp = "UDP"
+    case automatic = "自动"
+
+    func selecting(_ lease: RemoteTURN) throws -> RemoteTURN? {
+        // Validate the entire signed-in response before filtering. A test
+        // cannot introduce a new endpoint or hide a malformed lease.
+        _ = try lease.lifetime()
+        let urls = lease.urls.filter { url in
+            switch self {
+            case .tls443: return url == "turns:turn.cloudflare.com:443?transport=tcp"
+            case .udp: return url.hasPrefix("turn:") && url.hasSuffix("?transport=udp")
+            case .automatic: return true
+            }
+        }
+        guard !urls.isEmpty else { return nil }
+        return RemoteTURN(username:lease.username,credential:lease.credential,urls:urls,
+                          issued_at:lease.issued_at,expires_at:lease.expires_at)
+    }
+}
+
 @MainActor @Observable
 final class DiagnosticMode {
     private(set) var destination: Device?
@@ -114,6 +145,7 @@ final class DiagnosticMode {
     private(set) var failed = false
     private(set) var sent = 0
     private(set) var turnTestPending = false
+    private(set) var testPath: TURNProbePath = .tls443
     @ObservationIgnored private weak var source: Desk?
     @ObservationIgnored private var generation = ""
     @ObservationIgnored private var expires = ContinuousClock.now
@@ -142,19 +174,26 @@ final class DiagnosticMode {
         // A delayed toggle from a previous sheet must not arm a new session.
         guard until == deadline, destination?.id == peer else { return }
         turnTestPending = enabled && canTestTURN(peer: peer)
+        if !turnTestPending { testPath = .tls443 }
+    }
+
+    func setTestPath(_ path: TURNProbePath, peer: String, until deadline: Date) {
+        guard turnTestPending, until == deadline, canTestTURN(peer:peer) else { return }
+        testPath = path
     }
 
     // A temporary network interruption cancels only the next-route override.
     // Keep the diagnostic session and its existing event history intact.
     func cancelTURNTest() {
         turnTestPending = false
+        testPath = .tls443
     }
 
     // Consume at request time. A rejection, failed handshake or change of
     // target must never make another attempt use the test route.
     func consumeTURNTest(peer: String) -> Bool {
         guard turnTestPending else { return false }
-        turnTestPending = false
+        cancelTURNTest()
         return canTestTURN(peer: peer)
     }
 
@@ -255,7 +294,7 @@ final class DiagnosticMode {
 
     func stop() {
         guard destination != nil else { return }
-        turnTestPending = false
+        cancelTURNTest()
         source = nil
         RemoteTrace.sink = nil
         generation = ""
