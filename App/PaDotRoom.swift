@@ -275,8 +275,8 @@ struct PaDotRoom: View {
             }
             ForEach(task.children) { child in
                 DisclosureGroup {
-                    Text(verbatim:child.result.isEmpty ? "尚无结果" : child.result)
-                        .textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
+                    DotAnswerView(child.result.isEmpty ? "尚无结果" : child.result)
+                        .frame(maxWidth:.infinity,alignment:.leading)
                 } label: {
                     Label("子代理 \(child.id.suffix(5)) · \(DotTask.label(child.status))",systemImage:"point.3.connected.trianglepath.dotted")
                         .font(.subheadline).frame(minHeight:40)

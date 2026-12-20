@@ -31,13 +31,17 @@ struct DotRoomIndex {
             return last.created_at
         }
         var title: String {
-            let title = Self.compact(first.content)
+            let title = first.role == "user" ? Self.compact(first.content) : Self.summary(first.content)
             return title.isEmpty ? "PaDot 任务" : title
         }
         var detail: String {
             let task = last.task
             let fallback = task.approval?.summary ?? (last.role == "assistant" ? last.content : "")
-            return Self.compact(DotAnswer(task.result.isEmpty ? fallback : task.result).body)
+            return Self.summary(task.result.isEmpty ? fallback : task.result)
+        }
+        private static func summary(_ value: String) -> String {
+            let text = String(DotAnswer(value).body.prefix(1024))
+            return compact(DotMarkdown(text).summary)
         }
         private static func compact(_ s: String) -> String {
             s.prefix(120).split(whereSeparator:{ $0.isWhitespace }).joined(separator:" ")

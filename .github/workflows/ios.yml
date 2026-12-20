@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   ios:
-    if: github.event.repository.private == true && github.repository == 'Passer1072/PaDesk-iOS' && github.ref == 'refs/heads/codex/padot-dock-15'
+    if: github.event.repository.private == true && github.repository == 'Passer1072/PaDesk-iOS' && github.ref == 'refs/heads/codex/padot-readable-16'
     runs-on: macos-26
     timeout-minutes: 10
     defaults:

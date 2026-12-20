@@ -19,12 +19,22 @@ func dotDay(_ date: Date) -> String {
 
 struct DotAnswerView: View {
     @Environment(\.deskStyle) private var style
+    let original: String
     let answer: DotAnswer
-    init(_ value: String) { answer = DotAnswer(value) }
+    let markdown: DotMarkdown
+    init(_ value: String) {
+        original = value
+        let split = DotAnswer(value)
+        answer = split
+        markdown = DotMarkdown(split.body)
+    }
 
     var body: some View {
         VStack(alignment:.leading,spacing:6) {
-            Text(verbatim:answer.body).textSelection(.enabled)
+            ForEach(markdown.blocks.indices,id:\.self) { i in
+                let block = markdown.blocks[i]
+                line(block).padding(.top,block.gap ? 7 : 0)
+            }
             if let sources = answer.sources {
                 DisclosureGroup {
                     Text(verbatim:sources).font(.footnote).textSelection(.enabled)
@@ -34,7 +44,51 @@ struct DotAnswerView: View {
                         .foregroundStyle(style.muted).frame(minHeight:36)
                 }
             }
+        }.contextMenu {
+            Button("复制原文",systemImage:"doc.on.doc") {
+                UIPasteboard.general.setItems([["public.utf8-plain-text":original]],options:[.localOnly:true])
+            }
         }
+    }
+
+    private func line(_ block: DotMarkdown.Block) -> some View {
+        HStack(alignment:.firstTextBaseline,spacing:7) {
+            switch block.kind {
+            case .bullet:
+                Text("•").font(.body.bold()).foregroundStyle(style.accent)
+            case .ordered(let index):
+                Text(verbatim:index + ".").monospacedDigit().foregroundStyle(style.accent)
+            default: EmptyView()
+            }
+            Text(render(block)).textSelection(.enabled)
+                .font(block.kind == .title ? .headline : .body)
+                .foregroundStyle(block.kind == .quote ? style.muted : style.ink)
+                .padding(.leading,block.kind == .quote ? 10 : 0)
+                .overlay(alignment:.leading) {
+                    if block.kind == .quote { Capsule().fill(style.accent).frame(width:3) }
+                }
+        }
+        .padding(block.kind == .code ? 8 : 0)
+        .background(block.kind == .code ? style.card : .clear,in:RoundedRectangle(cornerRadius:10))
+    }
+
+    private func render(_ block: DotMarkdown.Block) -> AttributedString {
+        var result = AttributedString("")
+        for run in block.runs {
+            var span = AttributedString(run.style == .citation ? "〔" + run.text + "〕" : run.text)
+            switch run.style {
+            case .plain: break
+            case .strong: span.font = Font.body.bold()
+            case .code:
+                span.font = Font.system(.callout,design:.monospaced)
+                if block.kind != .code { span.backgroundColor = style.cardHi }
+            case .citation:
+                span.font = Font.caption.bold()
+                span.foregroundColor = style.accent
+            }
+            result.append(span)
+        }
+        return result
     }
 }
 

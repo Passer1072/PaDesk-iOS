@@ -189,9 +189,20 @@ func testPaDot(_ root: URL) async throws {
 }
 
 private func testDotIndex() throws {
-    let trailer = "答复\n\n资料来源\n[1] https://example.org"
+    let marked = "## 主题\n\n正文**中文**紧邻[1]\n- 使用`API`\n> 注意\n1. [说明](https://example.org)\n```swift\n**原样**\n```"
+    let rendered = DotMarkdown(marked)
+    try expect(rendered.blocks.map(\.kind) == [.title,.paragraph,.bullet,.quote,.ordered("1"),.code])
+    try expect(rendered.blocks[1].runs.map(\.style) == [.plain,.strong,.plain,.citation])
+    try expect(rendered.blocks[2].runs.last?.style == .code)
+    try expect(rendered.blocks[5].runs.first?.text == "**原样**")
+    try expect(rendered.summary == "主题 正文中文紧邻 使用API 注意 说明 **原样**")
+    try expect(DotMarkdown("![替代文字](https://example.org/a.jpg)").summary == "替代文字")
+    try expect(DotMarkdown("<b>保留原文</b>").summary == "<b>保留原文</b>")
+    try expect(DotMarkdown("正文**不完整").summary == "正文**不完整")
+    print("PASS PaDot text-only formatting + CJK emphasis + list + quotes + passive resource labels")
+    let trailer = "**答复**\n\n资料来源\n[1] https://example.org"
     let answer = DotAnswer(trailer)
-    try expect(answer.body == "答复" && answer.sources == "[1] https://example.org")
+    try expect(answer.body == "**答复**" && answer.sources == "[1] https://example.org")
     for text in ["单一正文", "介绍\n\n资料来源\n下一章", "参考\n\n资料来源\n[] 空编号"] {
         try expect(DotAnswer(text).body == text && DotAnswer(text).sources == nil)
     }
