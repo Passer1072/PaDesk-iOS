@@ -15,6 +15,16 @@ struct DiagnosticsView: View {
                     LabeledContent("剩余时间") { Text(until, style:.timer).monospacedDigit() }
                     LabeledContent("提交至 PaCore",value:"\(mode.sent) 条")
                     if mode.failed { Text("部分事件回传失败").foregroundStyle(style.warning) }
+                    HStack(spacing: 8) {
+                        Toggle("下次仅测试 TURN", isOn: Binding(
+                            get: { mode.turnTestPending },
+                            set: { mode.setTURNTest($0, peer: pc.id, until: until) }
+                        ))
+                        .disabled(!mode.canTestTURN(peer: pc.id))
+                        .accessibilityIdentifier("diagnostics.nextTURNTest")
+                        Help("下次仅测试 TURN", "仅对这台电脑的下一次远控生效，仍需电脑同意。跳过直连和家庭网桥，单独测试 Cloudflare TURN。之后自动恢复正常选路。")
+                            .buttonStyle(.borderless)
+                    }
                     Button("检测服务和网桥") { mode.check(desk) }
                     Button("停止回传",role:.destructive) { mode.stop() }
                 }.listRowBackground(style.panel)

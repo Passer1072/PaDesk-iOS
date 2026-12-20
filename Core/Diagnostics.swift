@@ -43,6 +43,16 @@ struct DiagnosticEvent: Codable, Equatable {
         "remote_fast_answer", "remote_fast_ice", "remote_fast_retry",
         "remote_offer_sent", "remote_no_answer", "remote_ice_sent",
         "remote_ice_rx", "remote_ice_rx_end", "remote_ice_tx_end",
+        "remote_auth_rebuild", "remote_auth_devices", "remote_auth_devices_ok",
+        "remote_turn_test", "remote_turn_handoff", "remote_turn_handoff_ok", "remote_handoff_failed",
+        "remote_home_stalled", "remote_turn_pending", "remote_turn_prepared", "remote_turn_prepare_fail",
+        "remote_lease_dns_ms", "remote_lease_connect_ms", "remote_lease_tls_ms", "remote_lease_ttfb_ms",
+        "remote_lease_new_total_ms", "remote_lease_reuse_total_ms", "remote_lease_total_ms",
+        "remote_lease_wait_dns", "remote_lease_wait_connect", "remote_lease_wait_tls", "remote_lease_wait_send",
+        "remote_lease_wait_ttfb", "remote_lease_wait_body", "remote_lease_wait_unknown",
+        "remote_lease_http_code", "remote_lease_network", "remote_lease_invalid",
+        "remote_exit", "remote_background", "remote_rejected", "remote_device_unavailable",
+        "remote_request_failed", "remote_bad_signal", "remote_timeout", "remote_ice_tx",
         "remote_turn_prepare", "remote_turn_gather", "remote_turn_slow",
         "remote_turn_candidate", "remote_turn_udp", "remote_turn_tls",
         "remote_turn_udp_unreachable", "remote_turn_tls_unreachable",
@@ -103,6 +113,8 @@ final class DiagnosticMode {
     private(set) var last: [DiagnosticEvent] = []
     private(set) var failed = false
     private(set) var sent = 0
+    private(set) var turnTestPending = false
+    @ObservationIgnored private weak var source: Desk?
     @ObservationIgnored private var generation = ""
     @ObservationIgnored private var expires = ContinuousClock.now
     @ObservationIgnored private var seq = 0
@@ -121,10 +133,37 @@ final class DiagnosticMode {
         return max(0, min(900, Int(ContinuousClock.now.duration(to: expires).components.seconds)))
     }
 
+    func canTestTURN(peer: String) -> Bool {
+        guard let source, source.online, let destination, remaining(for: peer) > 0 else { return false }
+        return Self.canSend(source, to: destination)
+    }
+
+    func setTURNTest(_ enabled: Bool, peer: String, until deadline: Date) {
+        // A delayed toggle from a previous sheet must not arm a new session.
+        guard until == deadline, destination?.id == peer else { return }
+        turnTestPending = enabled && canTestTURN(peer: peer)
+    }
+
+    // A temporary network interruption cancels only the next-route override.
+    // Keep the diagnostic session and its existing event history intact.
+    func cancelTURNTest() {
+        turnTestPending = false
+    }
+
+    // Consume at request time. A rejection, failed handshake or change of
+    // target must never make another attempt use the test route.
+    func consumeTURNTest(peer: String) -> Bool {
+        guard turnTestPending else { return false }
+        turnTestPending = false
+        return canTestTURN(peer: peer)
+    }
+
     func start(_ desk: Desk, pc: Device) {
         guard destination == nil, Self.canSend(desk, to: pc) else { return }
         let session = Wire.id()
         generation = session
+        source = desk
+        turnTestPending = false
         destination = pc
         seq = 0
         failed = false
@@ -216,6 +255,8 @@ final class DiagnosticMode {
 
     func stop() {
         guard destination != nil else { return }
+        turnTestPending = false
+        source = nil
         RemoteTrace.sink = nil
         generation = ""
         worker?.cancel()

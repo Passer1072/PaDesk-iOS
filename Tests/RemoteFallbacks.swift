@@ -109,6 +109,13 @@ func testRemoteFallbacks() async throws {
     }
     let offer = fixtureSDP + "relay\r\n"
     let answer = fixtureSDP + "srflx\r\n"
+    try expect(RemoteRouteTiming.afterAnswer(now:8553,directDeadline:11083,canRelay:true) == 12553)
+    try expect(RemoteRouteTiming.afterAnswer(now:1000,directDeadline:11083,canRelay:true) == 5500)
+    try expect(!RemoteRouteTiming.stalledBridge(elapsed:7499,leaseReady:true,answered:false))
+    try expect(!RemoteRouteTiming.stalledBridge(elapsed:7500,leaseReady:false,answered:false))
+    try expect(!RemoteRouteTiming.stalledBridge(elapsed:7500,leaseReady:true,answered:true))
+    try expect(RemoteRouteTiming.stalledBridge(elapsed:7500,leaseReady:true,answered:false))
+    try reject { _ = try attempt.selectHome() }
     try expect(try attempt.request().turn == true)
     try expect(try attempt.request().diagnosticSeconds == nil)
     try expect(try attempt.request(diagnosticSeconds:900).diagnosticSeconds == 900)
@@ -117,6 +124,15 @@ func testRemoteFallbacks() async throws {
     try reject { _ = try attempt.selectTURN(offer) }
     _ = try inbound(RemoteSignal(id:grant,from:pc.id,to:phone.id,sid:sid,t:"accept",
                                  control:false,format:"jpeg-v1",trickle:true,home:true,turn:true))
+    // A one-shot relay test still requires the same acceptance + encrypted
+    // handoff. It sends no direct SDP or home media before that handoff.
+    var relayTest = attempt
+    try reject { _ = try relayTest.selectTURN(offer) }
+    let handoff = try relayTest.selectHome().0
+    try expect(handoff.t == "home" && handoff.grant == grant && handoff.sid == sid)
+    let relayOffer = try relayTest.selectTURN(offer)
+    try expect(relayOffer.t == "turn" && relayOffer.grant == grant && relayOffer.sid == sid)
+    try reject { _ = try relayTest.selectTURN(offer) }
     _ = try attempt.offer("v=0")
     try reject { _ = try attempt.selectTURN(offer) }
     _ = try attempt.selectHome()

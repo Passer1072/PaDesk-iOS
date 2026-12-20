@@ -252,7 +252,7 @@ final class Access {
     func obscure() { viewer?.releaseFocus() }
     func background() {
         isActive = false
-        viewer?.stop("已离开 PaDesk")
+        viewer?.stop("已离开 PaDesk", background:true)
         desk?.pause()
         poll?.cancel()
         poll = nil
@@ -261,7 +261,7 @@ final class Access {
         let current = auth, adapter = http
         poll?.cancel()
         poll = nil
-        viewer?.stop("已退出登录")
+        viewer?.stop("已退出登录", exit:true)
         viewer = nil
         desk?.shutdown()
         desk = nil

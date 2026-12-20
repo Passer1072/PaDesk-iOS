@@ -5,6 +5,21 @@ enum RemoteTrace {
     @MainActor static var sink: ((String, Int) -> Void)?
 }
 
+/// Relative route deadlines never renew the separate authorization window.
+enum RemoteRouteTiming {
+    static func afterAnswer(now: Int, directDeadline: Int, canRelay: Bool) -> Int {
+        // Late replies still need time for the last public candidates to arrive.
+        canRelay ? max(now + 4_000, min(directDeadline, now + 4_500)) :
+            min(directDeadline, now + 7_000)
+    }
+
+    static func stalledBridge(elapsed: Int, leaseReady: Bool, answered: Bool) -> Bool {
+        // Preserve the full handshake budget after a bridge answer. In particular
+        // never race a TURN offer against an authenticated home exchange.
+        elapsed >= 7_500 && leaseReady && !answered
+    }
+}
+
 /// PaCore grants one short-lived relay allocation to the viewer. Credentials stay
 /// in memory and are never encoded in RemoteSignal, diagnostics or local storage.
 struct RemoteTURN: Decodable, Sendable {

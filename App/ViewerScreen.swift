@@ -90,7 +90,7 @@ struct ViewerScreen: View {
         .foregroundStyle(.white).tint(Color(rgb:0x8eccff)).preferredColorScheme(.dark)
         .interactiveDismissDisabled(true)
         .onAppear { viewer.start() }
-        .onDisappear { viewer.stop("已退出共享"); desk.history?.foreground(true) }
+        .onDisappear { viewer.stop("已退出共享", exit:true); desk.history?.foreground(true) }
         .onChange(of:phase) { _,state in if state != .active { blur() } }
         .onChange(of:viewer.focused) { _,active in if !active { keyboard = false; drag = false; text = "" } }
         .onChange(of:desk.selectedPeer) { _,id in if id != viewer.peer.id { exit() } }
@@ -132,7 +132,7 @@ struct ViewerScreen: View {
     }
     private func exit() {
         blur()
-        viewer.stop("已退出共享")
+        viewer.stop("已退出共享", exit:true)
         access.viewer = nil
     }
     private var touchBar: some View {

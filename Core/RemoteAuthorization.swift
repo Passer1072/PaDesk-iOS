@@ -3,17 +3,49 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// One /auth/me request at a time. The next check and a full retry fit
-/// within the original 13 s window even at both resource timeouts.
+/// One request at a time. Even after two complete request timeouts the
+/// original 13 s deadline leaves 1.75 s for another check (before scheduling jitter).
 struct RemoteAuthorization {
     static let freshnessMS = 13_000
     static let requestMS = 4_250
     static let resourceMS = 4_500
-    private(set) var waitMS = 3_000
+    private(set) var waitMS = 2_000
     private(set) var failures = 0
+    private(set) var rebuild = false
+    private(set) var useDevices = false
+    private var replacements = 0
 
     static func isFresh(since verified: Int, at now: Int) -> Bool {
         now >= verified && now - verified < freshnessMS
+    }
+
+    static func verifyAccount(_ account: Account, user: User, viewer: Device, identity: Identity) throws {
+        try account.validate(name:user.username, identity:identity, prior:viewer)
+        guard account.device.active, account.user.id == user.id, account.user.role == user.role
+        else { throw PaError.mismatch }
+    }
+
+    /// PaCore's authenticated GET /devices lists the calling device first.
+    /// A stale presence heartbeat must not be mistaken for a revocation.
+    static func verifyDevices(_ devices: [Device], user: User, viewer: Device, host: Device,
+                              publicKey: Data, expires: Int?) throws {
+        guard let phone = devices.first, phone.id == viewer.id, host.id != phone.id,
+              let pc = devices.first(where: { $0.id == host.id }),
+              Set(devices.map(\.id)).count == devices.count,
+              expires.map({ $0 > Wire.now }) ?? true else { throw PaError.mismatch }
+        try phone.validate()
+        try pc.validate()
+        guard viewer.active, host.active, phone.active, pc.active,
+              viewer.user_id == user.id, host.user_id == user.id,
+              phone.user_id == user.id, pc.user_id == user.id,
+              viewer.username == user.username, host.username == user.username,
+              phone.username == user.username, pc.username == user.username,
+              viewer.platform == "ios", phone.platform == "ios",
+              host.platform == "windows", pc.platform == "windows",
+              phone.public_key == publicKey.base64EncodedString(), phone.public_key == viewer.public_key,
+              pc.public_key == host.public_key, pc.public_key != phone.public_key,
+              phone.capabilities.contains("remote-viewer-v1"), pc.capabilities.contains("remote-host-v1")
+        else { throw PaError.mismatch }
     }
 
     enum Failure: String {
@@ -63,8 +95,18 @@ struct RemoteAuthorization {
     mutating func retry(_ failure: Failure) -> Bool {
         guard failure != .invalid, failure != .tls else { return false }
         failures += 1
+        // Replace at most two pools per window. Only the first replacement
+        // uses the independent active-session route. Never race two answers.
+        switch failure {
+        case .timeout, .lost, .dns, .connect, .network: rebuild = replacements < 2
+        default: rebuild = false
+        }
+        useDevices = rebuild && replacements == 0
+        if rebuild { replacements += 1 }
         switch (failure, failures) {
         case (.rate, _): waitMS = 3_000
+        case (.timeout, 1): waitMS = 100
+        case (.timeout, 2): waitMS = 150
         case (_, 1): waitMS = 400
         case (_, 2): waitMS = 800
         default: waitMS = 2_000

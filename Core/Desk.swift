@@ -222,6 +222,7 @@ final class Desk {
                 } catch {
                     if Task.isCancelled || stopped { return }
                     online = false
+                    diagnostics.cancelTURNTest()
                     heartbeatAt = 0
                     queue.direct?.disconnect()
                     historyDirect?.disconnect()

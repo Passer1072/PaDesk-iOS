@@ -60,7 +60,7 @@ struct PaCoreOrigin: Equatable, Sendable {
     }
 }
 
-/// Per-request delegate for the opted-in authorization probe only. It does
+/// Per-request delegate for opted-in verification and lease timings. It does
 /// not retain the session or the viewer, or store URLSessionTaskMetrics.
 private final class AuthTaskProbe: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
@@ -119,11 +119,14 @@ final class PaCoreHTTPS: NSObject, ControlTransport, SmallFileTransport, URLSess
     let origin: PaCoreOrigin
     private let session: URLSession
     private let authorizationMetrics: RemoteAuthorization.MetricsSink?
+    private let leaseMetrics: RemoteAuthorization.MetricsSink?
 
     init(origin: PaCoreOrigin, remoteChecks: Bool = false,
-         authorizationMetrics: RemoteAuthorization.MetricsSink? = nil) {
+         authorizationMetrics: RemoteAuthorization.MetricsSink? = nil,
+         leaseMetrics: RemoteAuthorization.MetricsSink? = nil) {
         self.origin = origin
         self.authorizationMetrics = remoteChecks ? authorizationMetrics : nil
+        self.leaseMetrics = remoteChecks ? nil : leaseMetrics
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
@@ -185,18 +188,23 @@ final class PaCoreHTTPS: NSObject, ControlTransport, SmallFileTransport, URLSess
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         let data: Data, response: URLResponse
-        if let authorizationMetrics, method == "GET", path == "/auth/me", token != nil, body == nil {
+        let isCheck = method == "GET" && (path == "/auth/me" || path == "/devices") && body == nil
+        let isLease = method == "POST" && path == "/sessions/turn"
+        // Report a stalled claim before the viewer's 14 s outer deadline.
+        // The permit is single use. Do not replay this POST after a timeout.
+        if isLease { request.timeoutInterval = 12.75 }
+        if let report = isCheck ? authorizationMetrics : (isLease ? leaseMetrics : nil), token != nil {
             let probe = AuthTaskProbe()
             do {
                 (data, response) = try await session.data(for: request, delegate: probe)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 if !Task.isCancelled {
-                    await authorizationMetrics(probe.result(failed: !(200...299).contains(status)))
+                    await report(probe.result(failed: !(200...299).contains(status)))
                 }
             } catch {
                 if !Task.isCancelled {
                     let timeout = (error as? URLError)?.code == .timedOut
-                    await authorizationMetrics(probe.result(failed: true, timedOut: timeout))
+                    await report(probe.result(failed: true, timedOut: timeout))
                 }
                 throw error
             }
@@ -312,6 +320,13 @@ struct API: Sendable {
     }
 
     func me() async throws -> Account { try await call("GET", "/auth/me") }
+
+    // A one-use claim can wait for both the host permit and the provider.
+    // Keep it off the long-poll pool and outside the shorter /auth/me timeout.
+    func remoteLeaseSession(metrics: RemoteAuthorization.MetricsSink?) -> API {
+        guard let http = transport as? PaCoreHTTPS else { return self }
+        return API(PaCoreHTTPS(origin:http.origin,leaseMetrics:metrics),token:token)
+    }
 
     // Each call creates a separate session. Never share the authorization
     // connection with event polling, file transfers or signaling.

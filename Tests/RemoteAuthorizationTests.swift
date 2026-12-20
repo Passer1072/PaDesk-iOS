@@ -45,8 +45,100 @@ func testRemoteAuthorization() throws {
         try expect(Failure(error) == expected)
         try expect(DiagnosticEvent(expected.rawValue, 100, 1) != nil)
     }
+    try testCellularAuthorizationRetry()
+    try testDeviceAuthorization()
     try testAuthorizationMetrics()
-    print("PASS remote authorization deadlines, bounded retries, invalidation and network diagnostics")
+    print("PASS cellular authorization deadline, session rotation, device binding and network diagnostics")
+}
+
+private func testCellularAuthorizationRetry() throws {
+    typealias Auth = RemoteAuthorization
+    // 4b2fa02e: the last successful check took 1,935 ms. R5's third
+    // attempt had only 145 ms left once it started.
+    let verified = 7_765 + 1_935
+    try expect(Auth.isFresh(since:verified, at:22_555))
+    try expect(!Auth.isFresh(since:verified, at:22_708))
+    let trace = Auth.Timing(total:4_252, reused:true, sendEnd:2, failed:true, timedOut:true)
+    try expect(Dictionary(uniqueKeysWithValues:trace.events(first:false)) ==
+               ["remote_auth_wait_ttfb":4_250, "remote_auth_reuse_total_ms":4_252])
+    var plan = Auth()
+    try expect(!plan.rebuild && !plan.useDevices)
+    var elapsed = plan.waitMS + trace.total
+    try expect(plan.retry(.timeout) && plan.rebuild && plan.useDevices)
+    elapsed += plan.waitMS + trace.total
+    try expect(plan.retry(.timeout) && plan.rebuild && !plan.useDevices)
+    elapsed += plan.waitMS
+    try expect(Auth.isFresh(since:verified, at:verified + elapsed + 1_935))
+    try expect(!Auth.isFresh(since:verified, at:verified + elapsed + Auth.resourceMS))
+    try expect(plan.retry(.lost) && !plan.rebuild && !plan.useDevices)
+    for failure in [Auth.Failure.timeout, .lost, .connect, .dns, .network] {
+        var fresh = Auth()
+        try expect(fresh.retry(failure) && fresh.rebuild && fresh.useDevices)
+        try expect(!fresh.retry(.invalid) && !fresh.retry(.tls))
+    }
+    for failure in [Auth.Failure.offline, .server, .rate, .http] {
+        var fresh = Auth()
+        try expect(fresh.retry(failure) && !fresh.rebuild && !fresh.useDevices)
+    }
+    for code in ["remote_auth_rebuild", "remote_auth_devices", "remote_auth_devices_ok"] {
+        try expect(DiagnosticEvent(code, elapsed, 1) != nil)
+    }
+}
+
+private func testDeviceAuthorization() throws {
+    let identity = try Identity.generate()
+    let user = User(id:Wire.id(), username:"fixture", role:"member", quota_bytes:1_000, used_bytes:0)
+    // Preserve the bound IDs when changing just one authenticated field.
+    func device(_ d: Device, owner: String? = nil, name: String? = nil, platform: String? = nil,
+                key: String? = nil, status: String = "active", online: Bool = true,
+                caps: [String]? = nil) -> Device {
+        Device(id:d.id, user_id:owner ?? d.user_id, username:name ?? d.username, name:d.name,
+               platform:platform ?? d.platform, public_key:key ?? d.public_key, status:status,
+               online:online, last_seen:Wire.now - (online ? 0 : 100),
+               capabilities:caps ?? d.capabilities, direct_allowed:true)
+    }
+    let phone = device(testDevice(identity, user:user.id), caps:["chat", "remote-viewer-v1"])
+    let pc = testDevice(try Identity.generate(), user:user.id, platform:"windows")
+    let other = testDevice(try Identity.generate(), user:Wire.id())
+    func primary(_ profile: User, _ caller: Device, expires: Int = Wire.now + 60) throws {
+        let response = Account(user:profile, device:caller, token:nil, expires_at:expires)
+        try RemoteAuthorization.verifyAccount(response, user:user, viewer:phone, identity:identity)
+    }
+    try primary(user,phone)
+    var updated = user
+    updated.chat_bytes = 321
+    try primary(updated,phone)
+    let changedRole = User(id:user.id, username:user.username, role:"owner", quota_bytes:1_000, used_bytes:0)
+    try reject { try primary(changedRole,phone) }
+    try reject { try primary(user,phone,expires:Wire.now) }
+    try reject { try primary(user,testDevice(identity,user:user.id)) }
+    try reject { try primary(user,device(phone,status:"pending")) }
+    try reject { try primary(user,device(phone,status:"revoked")) }
+    try reject { try primary(user,device(phone,key:other.public_key)) }
+    func verify(_ roster: [Device], expires: Int? = Wire.now + 60) throws {
+        try RemoteAuthorization.verifyDevices(roster, user:user, viewer:phone, host:pc,
+                                              publicKey:identity.publicKey, expires:expires)
+    }
+    // Presence may lag behind while both devices remain authorized.
+    try verify([phone, other, pc])
+    try verify([device(phone, online:false), device(pc, online:false)], expires:nil)
+    try reject { try verify([phone,pc], expires:Wire.now) }
+    let missingOrDuplicate: [[Device]] = [[], [phone], [pc], [pc,phone], [phone,pc,phone], [phone,pc,pc], [phone,other]]
+    for roster in missingOrDuplicate {
+        try reject { try verify(roster) }
+    }
+    for peer in [phone, pc] {
+        for invalid in [device(peer, owner:other.user_id), device(peer, name:"different"),
+                        device(peer, platform:"web"), device(peer, key:other.public_key),
+                        device(peer, key:"bad"), device(peer, status:"pending"),
+                        device(peer, status:"revoked"), device(peer, caps:[])] {
+            try reject { try verify(peer.id == phone.id ? [invalid,pc] : [phone,invalid]) }
+        }
+    }
+    try reject {
+        try RemoteAuthorization.verifyDevices([phone,pc], user:user, viewer:phone, host:pc,
+                                              publicKey:Data(repeating:0,count:32), expires:nil)
+    }
 }
 
 private func testAuthorizationMetrics() throws {
