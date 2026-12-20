@@ -36,6 +36,7 @@ struct PaDotRoom: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.verticalSizeClass) private var height
     @State private var panel: DotPanel?
+    @State private var costTask: String?
     @State private var dockTab: DotDock.Tab = .activity
     @State private var compactOpen = false
     @State private var wideOpen = true
@@ -86,17 +87,19 @@ struct PaDotRoom: View {
                     Button("会话管理",systemImage:"bubble.left.and.bubble.right") { panel = .threads }
                     Button("模型与预设",systemImage:"slider.horizontal.3") { panel = .choices }
                     Button("服务授权",systemImage:"person.badge.key") { panel = .services }
+                    Button("Token 与费用",systemImage:"chart.bar") { panel = .economy }
                     Button("用量与并发",systemImage:"gauge.with.dots.needle.33percent") { panel = .usage }
                     Button("定时任务",systemImage:"calendar.badge.clock") { panel = .schedules }
                 } label: { Image(systemName:"ellipsis.circle").iconButton("PaDot 操作") }
             }
         }
-        .sheet(item:$panel) { item in
+        .sheet(item:$panel,onDismiss:{ costTask = nil }) { item in
             NavigationStack {
                 Group {
                     switch item {
                     case .choices: DotPreferenceView(model:model)
                     case .usage: DotUsageView(api:model.api)
+                    case .economy: DotEconomyView(model:model,task:costTask).id(ObjectIdentifier(model))
                     case .schedules: DotScheduleView(api:model.api,projects:model.projects)
                     case .services: DotServiceHub(model:model,staged:finishMail).id(ObjectIdentifier(model))
                     case .email: DotGmailPanel(model:model,pick:true,staged:finishMail).id(ObjectIdentifier(model))
@@ -292,19 +295,22 @@ struct PaDotRoom: View {
                 Label { Text(verbatim:"参考资料 · " + name) } icon: { Image(systemName:"paperclip") }
                     .font(.caption).foregroundStyle(style.accent)
             }
-            if task.status == "paused" {
+            if task.needsCostReview {
+                costButton(task.id)
+            } else if task.status == "paused" {
                 Button("恢复任务") { perform { try await model.api.dotRun(task.id,resume:true) } }.buttonStyle(.bordered)
             }
             ForEach(task.children) { child in
                 DisclosureGroup {
                     DotAnswerView(child.result.isEmpty ? "尚无结果" : child.result)
                         .frame(maxWidth:.infinity,alignment:.leading)
+                    if DotTask.needsCostReview(status:child.status,result:child.result) { costButton(child.id) }
                 } label: {
                     Label("子代理 \(child.id.suffix(5)) · \(DotTask.label(child.status))",systemImage:"point.3.connected.trianglepath.dotted")
                         .font(.subheadline).frame(minHeight:40)
                 }
             }
-            if let approval = task.approval {
+            if let approval = task.approval, !task.needsCostReview {
                 Text(verbatim:approval.summary).textSelection(.enabled).foregroundStyle(style.warning)
                 HStack {
                     Spacer()
@@ -339,6 +345,12 @@ struct PaDotRoom: View {
             name = file.name.components(separatedBy:CharacterSet(charactersIn:"/\\:").union(.controlCharacters)).joined(separator:"_")
             exporting = true
         }
+    }
+    private func costButton(_ id: String) -> some View {
+        Button("前往确认费用",systemImage:"creditcard") {
+            costTask = id
+            panel = .economy
+        }.buttonStyle(.bordered)
     }
     private func decide(_ approval: DotApproval, allow: Bool) {
         decision = Decision(title:allow ? "批准这项操作？" : "拒绝这项操作？",summary:approval.summary,destructive:!allow) {

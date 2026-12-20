@@ -91,6 +91,7 @@ private actor DotFixture: ControlTransport {
 func testPaDot(_ root: URL) async throws {
     try await testDotMail()
     try await testDotServices()
+    try await testDotEconomy()
     let fixture = DotFixture()
     let api = try API(fixture).authenticated(fixture.token)
     let session = DotSession(api:api)

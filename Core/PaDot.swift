@@ -523,6 +523,12 @@ final class DotSession {
     private func adopt(_ p: DotProfile) {
         if p.revision >= (profile?.revision ?? 0) { profile = p }
     }
+    func reloadBudgetProfile() async throws {
+        guard active else { throw CancellationError() }
+        let p = try await api.dotProfile()
+        guard active else { throw CancellationError() }
+        adopt(p)
+    }
     private func page(before: Int? = nil) async throws -> Page {
         let requestedRoom = roomID
         let suffix = threadID == "default" ? "" : "&thread_id=" + (try Wire.checked(threadID))
