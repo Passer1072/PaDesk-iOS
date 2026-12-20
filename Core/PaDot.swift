@@ -14,6 +14,7 @@ struct DotProfile: Decodable {
         let model, effort: String?
     }
     let revision: Int
+    let monthly_micros, task_micros: Int
     let provider, model, effort, preset, manual_model, manual_effort: String
     let presets: [Preset]
     var caption: String {
@@ -44,6 +45,34 @@ struct DotModels: Decodable {
 }
 struct DotUsage: Decodable {
     let spent_micros, reserved_micros, monthly_micros, running, queued, concurrency: Int
+    var available: Int {
+        max(0, max(0, max(0, monthly_micros) - max(0, spent_micros)) - max(0, reserved_micros))
+    }
+}
+struct DotBudget: Encodable, Equatable {
+    let revision, monthly_micros, task_micros: Int
+    // Use integer arithmetic. Reject grouping, signs, exponents and extra precision.
+    static func parse(_ text: String, separator: String = Locale.current.decimalSeparator ?? ".") -> Int? {
+        var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...14).contains(value.utf8.count) else { return nil }
+        if separator != "." && !separator.isEmpty {
+            value = value.replacingOccurrences(of: separator, with: ".")
+        }
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count), !parts[0].isEmpty,
+              parts.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
+              let dollars = Int(parts[0]), dollars <= 1_000_000 else { return nil }
+        let fraction = parts.count == 2 ? String(parts[1]) : "0"
+        guard (1...6).contains(fraction.count),
+              let micros = Int(fraction + String(repeating: "0", count: 6 - fraction.count)) else { return nil }
+        let total = dollars * 1_000_000 + micros
+        return total <= 1_000_000_000_000 ? total : nil
+    }
+    static func display(_ micros: Int) -> String {
+        var fraction = String(format:"%06d", micros % 1_000_000)
+        while fraction.last == "0" { fraction.removeLast() }
+        return String(micros / 1_000_000) + (fraction.isEmpty ? "" : (Locale.current.decimalSeparator ?? ".") + fraction)
+    }
 }
 struct DotSchedule: Decodable, Identifiable {
     let id, text, timezone: String
@@ -145,6 +174,7 @@ extension API {
     func dotModels() async throws -> DotModels { try await call("GET","/padot/models") }
     func dotUsage() async throws -> DotUsage { try await call("GET","/padot/usage") }
     func dotSave(_ value: DotChoices) async throws -> DotProfile { try await dotPatch("profile", value) }
+    func dotSaveBudget(_ value: DotBudget) async throws -> DotProfile { try await dotPatch("profile", value) }
 
     func dotArtifact(_ item: DotArtifact) async throws -> Data {
         struct File: Decodable { let data: String }

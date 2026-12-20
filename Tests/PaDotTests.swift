@@ -22,10 +22,14 @@ private actor DotFixture: ControlTransport {
         case "GET /padot/projects":
             return try json(["projects":[["id":"p","name":"草稿","mode":"manual","share_summary":false]]])
         case "GET /padot/profile","PATCH /padot/profile":
-            if method == "PATCH" {
+            if method == "PATCH" && data?["monthly_micros"] != nil {
+                try expect(data?.count == 3 && data?["revision"] as? Int == 2)
+                try expect(data?["monthly_micros"] as? Int == 3_500_000 && data?["task_micros"] as? Int == 0)
+            } else if method == "PATCH" {
                 try expect(data?["revision"] as? Int == 1 && data?["manual_model"] as? String == "")
             }
             return try json(["revision":method == "PATCH" ? 2 : 1,"model":"a","effort":"low","provider":"test","preset":"p",
+                             "monthly_micros":data?["monthly_micros"] ?? 0,"task_micros":0,
                              "manual_model":"override","manual_effort":"high","presets":[["id":"p","name":"日常"]]])
         case "GET /padot/events?after=0": return try json(["cursor":1,"events":[]])
         case "GET /padot/events?after=1": return try json(["cursor":2,"events":[["task_id":"t1","status":"cancelled"]]])
@@ -113,6 +117,18 @@ func testPaDot(_ root: URL) async throws {
     try expect(choices.manual_effort.isEmpty && choices.manual_model.isEmpty)
     try await session.save(choices)
     try expect(session.profile?.revision == 2)
+    for n in [0, 1, 51_102, 10_000_000, 999_999_999_999, 1_000_000_000_000] {
+        try expect(DotBudget.parse(DotBudget.display(n)) == n)
+    }
+    try expect(DotBudget.parse("3,50",separator:",") == 3_500_000)
+    for value in ["1.2222222","-2","1.2.3","12,000","1000000.000001","1e2","+",".","",String(repeating:"9",count:80)] {
+        try expect(DotBudget.parse(value,separator:".") == nil)
+    }
+    let budget = DotBudget(revision:2,monthly_micros:3_500_000,task_micros:0)
+    let changed = try await api.dotSaveBudget(budget)
+    try expect(changed.monthly_micros == 3_500_000 && changed.task_micros == 0)
+    let used = DotUsage(spent_micros:9,reserved_micros:3,monthly_micros:10,running:1,queued:0,concurrency:1)
+    try expect(used.available == 0)
     try await api.dotDecide("a",allow:false)
     try await api.dotRun("t1",resume:true)
     try await api.dotRun("t1",resume:false)

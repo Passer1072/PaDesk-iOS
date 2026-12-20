@@ -72,30 +72,108 @@ struct DotUsageView: View {
     let api: API
     @Environment(\.deskStyle) private var style
     @State private var usage: DotUsage?
+    @State private var profile: DotProfile?
+    @State private var monthly = ""
+    @State private var taskLimit = ""
+    @State private var busy = false
+    @State private var changed = false
+    @State private var confirmation: DotBudget?
     @State private var error: String?
+    private var proposal: DotBudget? {
+        guard let profile, let m = DotBudget.parse(monthly), let t = DotBudget.parse(taskLimit) else { return nil }
+        return DotBudget(revision:profile.revision, monthly_micros:m, task_micros:t)
+    }
 
     var body: some View {
         List {
             if let error { StatusLine(message:error) { Task { await load() } } }
             if let u = usage {
                 Section {
+                    LabeledContent("本月可用",value:money(u.available)).font(.headline)
                     LabeledContent("本月已用",value:money(u.spent_micros))
                     LabeledContent("预留",value:money(u.reserved_micros))
                     LabeledContent("每月预算",value:money(u.monthly_micros))
                 }.listRowBackground(style.card)
+                if let profile {
+                    Section {
+                        amount("每月",value:$monthly)
+                        amount("单任务",value:$taskLimit)
+                        if let draft = proposal {
+                            if draft.monthly_micros == 0 || draft.task_micros == 0 {
+                                Text("任一项为 0 将暂停新付费请求").font(.caption).foregroundStyle(style.warning)
+                            }
+                            Button("保存预算") { confirmation = draft }
+                                .disabled(draft.monthly_micros == profile.monthly_micros && draft.task_micros == profile.task_micros)
+                        } else {
+                            Text("请输入 0 至 100 万的金额，最多 6 位小数。").font(.caption).foregroundStyle(style.warning)
+                        }
+                        if profile.monthly_micros > 0 && profile.task_micros > 0 {
+                            Button("暂停新付费请求",role:.destructive) {
+                                confirmation = DotBudget(revision:profile.revision,monthly_micros:0,task_micros:profile.task_micros)
+                            }
+                        }
+                    } header: { Text("账号预算（美元）") }.listRowBackground(style.card)
+                }
                 Section {
                     LabeledContent("执行中",value:"\(u.running) / \(u.concurrency)")
                     LabeledContent("排队中",value:"\(u.queued)")
                 }.listRowBackground(style.card)
             } else if error == nil { ProgressView() }
-        }.page(style).navigationTitle("用量与并发").task { await load() }.refreshable { await load() }
+        }.page(style).navigationTitle("用量与并发").task { await load() }
+        .scrollDismissesKeyboard(.interactively)
+        .disabled(busy)
+        .toolbar { ToolbarItem(placement:.primaryAction) {
+            Button("刷新",systemImage:"arrow.clockwise") { Task { await load() } }.disabled(busy)
+        }}
+        .alert("确认更改账号预算？",isPresented:Binding(get:{ confirmation != nil },set:{ if !$0 { confirmation = nil } }),
+               presenting:confirmation) { value in
+            Button("取消",role:.cancel) {}
+            Button("确认") { Task { await save(value) } }
+        } message: { value in
+            Text("每月 \(money(value.monthly_micros))，单任务 \(money(value.task_micros))。新预算会同步至其他设备，已发出的请求仍可能计费。")
+        }
+        .alert("预算已更新",isPresented:$changed) { Button("好",role:.cancel) {} }
+    }
+    private func amount(_ title:String, value: Binding<String>) -> some View {
+        LabeledContent(title) {
+            TextField("0",text:value).keyboardType(.decimalPad)
+                .multilineTextAlignment(.trailing).accessibilityLabel(title + "预算（美元）")
+        }
     }
     private func money(_ value: Int) -> String {
         (Double(value) / 1_000_000).formatted(.currency(code:"USD").precision(.fractionLength(2...6)))
     }
+    private func adopt(_ p: DotProfile) {
+        profile = p
+        monthly = DotBudget.display(p.monthly_micros)
+        taskLimit = DotBudget.display(p.task_micros)
+    }
     private func load() async {
-        do { usage = try await api.dotUsage(); error = nil }
-        catch { self.error = error.localizedDescription }
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let p = try await api.dotProfile()
+            usage = try await api.dotUsage()
+            adopt(p)
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+    private func save(_ value: DotBudget) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let saved = try await api.dotSaveBudget(value)
+            adopt(saved)
+            changed = true
+            usage = nil
+            usage = try await api.dotUsage()
+            error = nil
+        } catch PaError.api(409,_) {
+            profile = nil
+            error = "其他设备已修改设置，请刷新后重新填写预算。"
+        } catch { self.error = error.localizedDescription }
     }
 }
 
