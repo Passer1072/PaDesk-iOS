@@ -6,7 +6,7 @@ struct DotPreferenceView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var profile: DotProfile?
     @State private var choices: DotChoices?
-    @State private var models: [DotModels.Model] = []
+    @State private var catalog: DotModels?
     @State private var error: String?
     @State private var saving = false
 
@@ -20,13 +20,7 @@ struct DotPreferenceView: View {
                     Picker("预设",selection:Binding(get:{ selected.preset },set:{ choices?.selectPreset($0) })) {
                         ForEach(profile.presets) { item in Text(verbatim:item.name).tag(item.id) }
                     }
-                    Picker("模型",selection:Binding(get:{ selected.manual_model },set:{ choices?.manual_model = $0 })) {
-                        Text("跟随预设").tag("")
-                        ForEach(models) { model in Text(verbatim:model.id).tag(model.id) }
-                        if !selected.manual_model.isEmpty && !models.contains(where:{ $0.id == selected.manual_model }) {
-                            Text(verbatim:selected.manual_model).tag(selected.manual_model)
-                        }
-                    }
+                    modelLink(profile,selected)
                     Picker("推理强度",selection:Binding(get:{ selected.manual_effort },set:{ choices?.manual_effort = $0 })) {
                         Text("跟随预设").tag("")
                         Text("关闭").tag("none")
@@ -52,9 +46,34 @@ struct DotPreferenceView: View {
                         } catch { self.error = error.localizedDescription }
                     }
                 }.buttonStyle(PrimaryAction()).listRowBackground(Color.clear)
+                    .disabled(catalog?.row(profile.provider,id:selected.resolved(profile))?.selectable != true)
             } else if error == nil { ProgressView() }
         }
-        .disabled(saving).page(style).navigationTitle("模型与预设").task { await load() }
+        .disabled(saving).page(style).navigationTitle("模型与预设")
+        .task { if choices == nil { await load() } }
+    }
+    private func modelLink(_ p:DotProfile, _ selected:DotChoices) -> some View {
+        let key = selected.resolved(p)
+        let row = catalog?.row(p.provider,id:key)
+        return NavigationLink {
+            DotCatalogView(api:model.api,provider:p.provider,inherited:selected.inherited(p),
+                           catalog:$catalog,choice:Binding(get:{ choices?.manual_model ?? "" },
+                                                           set:{ choices?.manual_model = $0 }))
+        } label: {
+            VStack(alignment:.leading,spacing:5) {
+                Text(selected.manual_model.isEmpty ? "模型 · 跟随预设" : "模型")
+                    .font(.caption).foregroundStyle(style.muted)
+                Text(verbatim:key).font(.body.bold())
+                if let pricing = row?.pricing, !pricing.caption.isEmpty {
+                    Text(verbatim:pricing.caption + " / 百万 token").font(.caption).foregroundStyle(style.muted)
+                }
+                if let reason = row?.restriction {
+                    Text(verbatim:reason).font(.caption).foregroundStyle(style.warning)
+                } else if row == nil {
+                    Text("此模型不在当前目录中，请刷新或选择其他模型。").font(.caption).foregroundStyle(style.warning)
+                }
+            }.padding(.vertical,4)
+        }
     }
     private func load() async {
         error = nil
@@ -63,8 +82,98 @@ struct DotPreferenceView: View {
             let list = try await model.api.dotModels()
             profile = p
             choices = DotChoices(p)
-            models = list.models.filter { $0.provider == p.provider }
+            catalog = list
         } catch { self.error = error.localizedDescription }
+    }
+}
+
+private struct DotCatalogView: View {
+    let api: API
+    let provider: String
+    let inherited: String
+    @Binding var catalog: DotModels?
+    @Binding var choice: String
+    @Environment(\.deskStyle) private var style
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scene
+    @State private var query = ""
+    @State private var loading = false
+    @State private var issue: String?
+    private var source: DotModels.Source? { catalog?.sources?.first { $0.provider == provider } }
+
+    var body: some View {
+        let rows = catalog?.rows(provider,filter:query) ?? []
+        return List {
+            if let issue { StatusLine(message:issue) { Task { await refresh() } } }
+            Section {
+                if let source {
+                    HStack {
+                        Text(verbatim:source.label)
+                        Spacer()
+                        if let stamp = source.updated_at, stamp > 0 {
+                            Text(Date(timeIntervalSince1970:TimeInterval(stamp)),format:.dateTime.month().day().hour().minute())
+                        }
+                    }.font(.caption).foregroundStyle(style.muted)
+                }
+                if query.isEmpty {
+                    Button { choice = ""; dismiss() } label: {
+                        HStack {
+                            Text("跟随预设")
+                            Text(verbatim:inherited).font(.caption).foregroundStyle(style.muted)
+                            Spacer()
+                            if choice.isEmpty { Image(systemName:"checkmark").foregroundStyle(style.accent) }
+                        }.frame(minHeight:40)
+                    }.disabled(catalog?.row(provider,id:inherited)?.selectable != true || loading)
+                }
+            } header: { Text(verbatim:provider) }.listRowBackground(style.card)
+            Section {
+                ForEach(rows) { item in row(item) }
+                if rows.isEmpty && !loading {
+                    Text(query.isEmpty ? "尚无可列出的模型" : "没有匹配的模型").foregroundStyle(style.muted)
+                }
+            } header: { Text("每百万 token · 美元") }.listRowBackground(style.card)
+        }
+        .page(style)
+        .searchable(text:$query,prompt:"搜索模型名称")
+        .navigationTitle("选择模型")
+        .refreshable { await refresh() }
+        .onChange(of:scene) { _, phase in
+            if phase == .active { Task { await refresh(force:false) } }
+        }
+        .toolbar {
+            ToolbarItem(placement:.primaryAction) {
+                if loading { ProgressView() }
+                else { Button("刷新",systemImage:"arrow.clockwise") { Task { await refresh() } } }
+            }
+        }
+    }
+    private func row(_ item: DotModels.Model) -> some View {
+        Button { choice = item.id; dismiss() } label: {
+            HStack {
+                VStack(alignment:.leading,spacing:5) {
+                    Text(verbatim:item.id).font(.body).foregroundStyle(item.selectable ? style.ink : style.muted)
+                    if let pricing = item.pricing, !pricing.caption.isEmpty {
+                        Text(verbatim:pricing.caption).font(.caption).foregroundStyle(style.muted)
+                    }
+                    if let reason = item.restriction {
+                        Text(verbatim:reason).font(.caption).foregroundStyle(style.warning)
+                    }
+                }
+                Spacer()
+                if !choice.isEmpty && choice == item.id { Image(systemName:"checkmark").foregroundStyle(style.accent) }
+            }.frame(minHeight:44).padding(.vertical,3).contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(!item.selectable || loading)
+    }
+    private func refresh(force:Bool = true) async {
+        guard !loading else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            catalog = try await api.dotModels(refresh:force)
+            issue = nil
+        } catch {
+            if !Task.isCancelled { issue = error.localizedDescription }
+        }
     }
 }
 

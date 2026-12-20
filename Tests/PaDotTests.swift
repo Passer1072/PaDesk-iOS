@@ -19,6 +19,18 @@ private actor DotFixture: ControlTransport {
         }
         let data = try body.map { try JSONSerialization.jsonObject(with:$0) as? [String:Any] } ?? nil
         switch method + " " + path {
+        case "GET /padot/models":
+            return try json(["models":[["id":"legacy","provider":"test"]]])
+        case "GET /padot/models?refresh=1":
+            let rows: [[String:Any]] = [
+                ["id":"available","provider":"test","available":true,
+                    "pricing":["input":1_000_000,"cached_input":250_000,"output":4_250_000]],
+                ["id":"available","provider":"other","available":false],
+                ["id":"retired","provider":"test","available":false,"reason":"模型不支持对话"],
+                ["id":"unpriced","provider":"test","available":true,"pricing":["input":1]],
+                ["id":"known","provider":"test","available":true,"pricing":["input":0,"output":1]]]
+            let sources: [[String:Any]] = [["provider":"test","status":"live","updated_at":42]]
+            return try json(["models":rows,"sources":sources,"configured":["test"]] as [String:Any])
         case "GET /padot/projects":
             return try json(["projects":[["id":"p","name":"草稿","mode":"manual","share_summary":false]]])
         case "GET /padot/profile","PATCH /padot/profile":
@@ -113,7 +125,20 @@ func testPaDot(_ root: URL) async throws {
     guard let profile = session.profile else { throw PaError.mismatch }
     try expect(profile.caption == "日常 · override")
     var choices = DotChoices(profile)
+    let oldCatalog = try await api.dotModels()
+    try expect(oldCatalog.models.first?.selectable == true && oldCatalog.sources == nil)
+    let catalog = try await api.dotModels(refresh:true)
+    try expect(catalog.rows("test",filter:" AVAIL ").map(\.id) == ["available"])
+    try expect(catalog.row("test",id:"retired")?.restriction == "模型不支持对话")
+    try expect(catalog.row("test",id:"unpriced")?.selectable == false)
+    try expect(catalog.row("test",id:"known")?.selectable == true)
+    try expect(catalog.row("other",id:"available")?.selectable == false)
+    try expect(catalog.sources?.first?.updated_at == 42 && catalog.sources?.first?.label == "已同步")
+    let money = catalog.row("test",id:"available")?.pricing?.caption
+    try expect(money == "输入 $1 · 缓存输入 $" + DotBudget.display(250_000) + " · 输出 $" + DotBudget.display(4_250_000))
+    try expect(choices.resolved(profile) == "override" && choices.inherited(profile) == "a")
     choices.selectPreset("other")
+    try expect(choices.resolved(profile) == "a")
     try expect(choices.manual_effort.isEmpty && choices.manual_model.isEmpty)
     try await session.save(choices)
     try expect(session.profile?.revision == 2)
@@ -142,5 +167,5 @@ func testPaDot(_ root: URL) async throws {
     do { try await api.dotRun("../tasks/t1",resume:true); throw PaError.disconnected } catch PaError.mismatch {}
     let after = await fixture.calls.count
     try expect(after == count)
-    print("PASS PaDot paging + progress + one-task UTF-8 reference + retry identity + profile + control + schedules + artifacts")
+    print("PASS PaDot paging + references + retries + profile + live/legacy catalogs + price units + controls + schedules + artifacts")
 }

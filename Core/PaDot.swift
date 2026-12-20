@@ -38,10 +38,68 @@ struct DotChoices: Encodable {
         manual_model = ""
         manual_effort = ""
     }
+    func inherited(_ profile: DotProfile) -> String {
+        guard let value = profile.presets.first(where:{ $0.id == preset })?.model, !value.isEmpty
+        else { return profile.model }
+        return value
+    }
+    func resolved(_ profile: DotProfile) -> String {
+        manual_model.isEmpty ? inherited(profile) : manual_model
+    }
 }
 struct DotModels: Decodable {
-    struct Model: Decodable, Identifiable { let id, provider: String }
+    struct Pricing: Decodable {
+        let input, output, cached_input: Int?
+        var caption: String {
+            var values: [String] = []
+            if let input, input >= 0 { values.append("输入 $" + DotBudget.display(input)) }
+            if let cached_input, cached_input >= 0 { values.append("缓存输入 $" + DotBudget.display(cached_input)) }
+            if let output, output >= 0 { values.append("输出 $" + DotBudget.display(output)) }
+            return values.joined(separator:" · ")
+        }
+    }
+    struct Model: Decodable, Identifiable {
+        let id, provider: String
+        let available: Bool?
+        let reason: String?
+        let pricing: Pricing?
+        var selectable: Bool {
+            // Older PaCore versions supplied only their approved, priced IDs.
+            guard let available else { return true }
+            return available && (pricing?.input ?? -1) >= 0 && (pricing?.output ?? -1) >= 0
+        }
+        var restriction: String? {
+            if selectable { return nil }
+            if let reason, !reason.isEmpty { return reason }
+            return available == false ? "暂未适配" : "缺少完整价格"
+        }
+    }
+    struct Source: Decodable {
+        let provider, status: String
+        let updated_at: Int?
+        var label: String {
+            switch status {
+            case "live": return "已同步"
+            case "cached": return "上次同步"
+            case "stale": return "目录已过期"
+            case "unconfigured": return "未配置密钥"
+            case "error": return "同步失败"
+            default: return "待更新"
+            }
+        }
+    }
     let models: [Model]
+    let sources: [Source]?
+    let configured: [String]?
+    func rows(_ provider:String, filter: String = "") -> [Model] {
+        let term = filter.trimmingCharacters(in:.whitespacesAndNewlines)
+        return models.filter {
+            $0.provider == provider && (term.isEmpty || $0.id.localizedCaseInsensitiveContains(term))
+        }
+    }
+    func row(_ provider: String, id: String) -> Model? {
+        models.first { $0.provider == provider && $0.id == id }
+    }
 }
 struct DotUsage: Decodable {
     let spent_micros, reserved_micros, monthly_micros, running, queued, concurrency: Int
@@ -171,7 +229,9 @@ extension API {
         try await call("PATCH", "/padot/" + path, JSONEncoder().encode(payload))
     }
     func dotProfile() async throws -> DotProfile { try await call("GET","/padot/profile") }
-    func dotModels() async throws -> DotModels { try await call("GET","/padot/models") }
+    func dotModels(refresh: Bool = false) async throws -> DotModels {
+        try await call("GET",refresh ? "/padot/models?refresh=1" : "/padot/models")
+    }
     func dotUsage() async throws -> DotUsage { try await call("GET","/padot/usage") }
     func dotSave(_ value: DotChoices) async throws -> DotProfile { try await dotPatch("profile", value) }
     func dotSaveBudget(_ value: DotBudget) async throws -> DotProfile { try await dotPatch("profile", value) }
