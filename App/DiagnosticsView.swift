@@ -22,7 +22,7 @@ struct DiagnosticsView: View {
                         ))
                         .disabled(!mode.canTestTURN(peer: pc.id))
                         .accessibilityIdentifier("diagnostics.nextTURNTest")
-                        Help("下次仅测试 TURN", "仍需电脑同意。仅对下次远控生效，测试手机到中继的指定线路，随后恢复自动选路。")
+                        Help("下次仅测试 TURN", "仅对下一次远控生效。仍需通过主机授权核验，测试后恢复自动选路。")
                             .buttonStyle(.borderless)
                     }
                     if mode.turnTestPending {
