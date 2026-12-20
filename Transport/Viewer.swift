@@ -61,6 +61,7 @@ final class Viewer: Identifiable {
     @ObservationIgnored private var leaseRequestedAt = 0
     @ObservationIgnored private var leaseReady = false
     @ObservationIgnored private var turnTest = false
+    @ObservationIgnored private var testPath: TURNProbePath = .automatic
     @ObservationIgnored private var homeStarted = 0
     @ObservationIgnored private var homeAnswered = false
     @ObservationIgnored private var trickle: Task<Void, Never>?
@@ -93,6 +94,7 @@ final class Viewer: Identifiable {
     @ObservationIgnored private var deadline = monotonicMS() + 45_000
     @ObservationIgnored private var lastReceived = 0
     @ObservationIgnored private var heartbeat = RemoteHeartbeat()
+    @ObservationIgnored private var relayCounters: RemoteRelayCounters?
     @ObservationIgnored private var traced: Set<String> = []
     @ObservationIgnored private var diagnostics: (@MainActor (String,Int) -> Void)?
     @ObservationIgnored private var nextRTTTrace = 0
@@ -136,8 +138,14 @@ final class Viewer: Identifiable {
         guard timer == nil, stage == .requesting else { return }
         diagnostics = desk.diagnostics.viewerTrace(peer:peer.id,sid:handshake.sid)
         trace("remote_start")
+        let pendingPath = desk.diagnostics.testPath
         turnTest = desk.diagnostics.consumeTURNTest(peer:peer.id)
-        if turnTest { trace("remote_turn_test") }
+        if turnTest {
+            testPath = pendingPath
+            trace("remote_turn_test")
+            if testPath == .tls443 { trace("remote_turn_test_tls443") }
+            if testPath == .udp { trace("remote_turn_test_udp") }
+        }
         negotiation = Task { [weak self] in
             guard let self else { return }
             do {
@@ -570,10 +578,15 @@ final class Viewer: Identifiable {
         negotiation = Task { [weak self] in
             guard let self else { return }
             do {
-                let lease = try await request.value
+                let original = try await request.value
                 try Task.checkCancellation()
                 guard stage == .connecting, viaTURN else { return }
                 preparedLease = nil
+                guard let lease = try testPath.selecting(original) else {
+                    trace("remote_turn_test_unavailable")
+                    stop("本次凭据未提供所选的 TURN 测试线路。")
+                    return
+                }
                 turnSeconds = try lease.lifetime()
                 trace("remote_turn_lease")
                 if lease.urls.contains(where:{ $0.hasPrefix("turn:") }) { trace("remote_turn_config_udp") }
@@ -582,7 +595,7 @@ final class Viewer: Identifiable {
                 turnExpiresAt = lease.expires_at - 5
                 guard monotonicMS() < turnUntil else { turnExpired(); return }
                 deadline = min(turnUntil, monotonicMS() + 18_000)
-                connectingHint = "正在连接 Cloudflare TURN"
+                connectingHint = testPath == .automatic ? "正在连接 Cloudflare TURN" : "正在测试 TURN " + testPath.rawValue
                 var measure: (@MainActor @Sendable (String,Int) -> Void)?
                 if diagnostics != nil && desk.diagnostics.remaining(for:peer.id) > 0 {
                     measure = { [weak self] code,value in self?.trace(code,ms:value) }
@@ -675,6 +688,7 @@ final class Viewer: Identifiable {
         sampleStart = openedAt
         lastStats = openedAt
         lastReceived = openedAt
+        if viaTURN && diagnostics != nil { relayCounters = RemoteRelayCounters() }
     }
 
     private func ping(_ now: Int) {
@@ -682,6 +696,7 @@ final class Viewer: Identifiable {
         command(["t":"ping","n":now])
         guard stage == .active else { return }
         heartbeat.sent(now)
+        relayCounters?.pingTx += 1
         traceOnce("remote_ping_tx")
     }
     private func readHome(_ link: RTCLine, _ route: HomeRoute) {
@@ -787,8 +802,10 @@ final class Viewer: Identifiable {
     }
 
     private func listen(_ link: RTCLine) {
+        let relay = viaTURN, countRelay = relayCounters != nil
         reader = Task.detached(priority: .userInitiated) { [weak self] in
             var assembler = FrameAssembler()
+            var pathRTT = 0
             var receivedPiece = false, assembled = false, decodeFailed = false
             do {
                 for try await frame in link.frames {
@@ -796,16 +813,23 @@ final class Viewer: Identifiable {
                     switch frame.channel {
                     case .screen:
                         guard frame.binary else { throw PaError.mismatch }
+                        let arrived = monotonicMS()
                         if !receivedPiece {
                             receivedPiece = true
                             await self?.traceOnce("remote_first_piece")
                         }
-                        guard let packet = assembler.ingest(frame.data, now: monotonicMS()) else { continue }
+                        let packet = assembler.ingest(frame.data, now: arrived, relayRTT: relay ? pathRTT : nil)
+                        if countRelay {
+                            await self?.relayPiece(at: arrived, assembled: assembler.assembledCount,
+                                                   partials: assembler.incompleteIfStopped)
+                        }
+                        guard let packet else { continue }
                         if !assembled {
                             assembled = true
                             await self?.traceOnce("remote_first_frame")
                         }
                         guard let image = JPEG.decode(packet) else {
+                            if countRelay { await self?.relayDecodeFailed() }
                             if !decodeFailed {
                                 decodeFailed = true
                                 await self?.traceOnce("remote_decode_fail")
@@ -815,7 +839,7 @@ final class Viewer: Identifiable {
                         await self?.display(image, number: packet.number)
                     case .control:
                         guard !frame.binary, frame.data.count <= 4096 else { throw PaError.mismatch }
-                        try await self?.control(frame.data)
+                        pathRTT = try await self?.control(frame.data) ?? 0
                     default: throw PaError.mismatch
                     }
                 }
@@ -831,31 +855,42 @@ final class Viewer: Identifiable {
         }
     }
 
+    private func relayPiece(at now: Int, assembled: Int, partials: Int) {
+        relayCounters?.piece(at: now, assembled: assembled, partials: partials)
+    }
+    private func relayDecodeFailed() {
+        relayCounters?.decodeFailures += 1
+    }
     private func display(_ value: CGImage, number: Int) {
         guard stage == .active, video == nil else { return }
         image = value
         dimensions = CGSize(width:value.width,height:value.height)
         traceOnce("remote_display")
         frames += 1
+        relayCounters?.display(at: monotonicMS())
         command(["t":"frame", "n":number])
+        if stage == .active { relayCounters?.ackSent += 1 }
     }
-    private func control(_ packet: Data) throws {
+    @discardableResult
+    private func control(_ packet: Data) throws -> Int {
         struct Control: Decodable { let t: String; let n: Int?; let format: String?; let reason: String? }
         let event = try Wire.decode(Control.self, packet)
-        guard stage == .active else { return }
+        guard stage == .active else { return rtt }
         traceOnce("remote_control_rx")
         switch event.t {
         case "ping":
             guard let n = event.n else { throw PaError.mismatch }
             traceOnce("remote_ping_rx")
+            relayCounters?.pingRx += 1
             lastReceived = monotonicMS()
             command(["t":"pong", "n":n])
             if stage == .active { traceOnce("remote_pong_tx") }
         case "pong":
             let now = monotonicMS()
-            guard let n = event.n, let elapsed = heartbeat.acknowledge(n,now:now) else { return }
+            guard let n = event.n, let elapsed = heartbeat.acknowledge(n,now:now) else { return rtt }
             lastReceived = now
             rtt = elapsed
+            relayCounters?.pongRx += 1
             traceOnce("remote_pong_rx")
             let late = n != heartbeat.lastSent
             if late { traceOnce("remote_pong_late") }
@@ -867,6 +902,7 @@ final class Viewer: Identifiable {
         case "fallback": if event.format == "jpeg-v1" && video != nil { fallback(notify:false) }
         default: break
         }
+        return rtt
     }
     private func reportVideo(_ count: Int) {
         guard let link = line, video != nil, !pollingStats else { return }
@@ -1056,6 +1092,12 @@ final class Viewer: Identifiable {
         }
         stage = .ended
         if gatheringRelay { trace("remote_turn_gather_cut") }
+        if let counters = relayCounters {
+            relayCounters = nil
+            for (code, value) in counters.events(now: monotonicMS(), lastHeartbeat: lastReceived) {
+                trace(code, ms: value)
+            }
+        }
         trace("remote_end")
         diagnostics = nil
         self.reason = reason

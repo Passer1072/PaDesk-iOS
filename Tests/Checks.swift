@@ -216,6 +216,7 @@ struct Checks {
                 try testHomeScreen()
                 try await testRemoteFallbacks()
                 try await testDiagnosticTURN(root)
+                try testRemoteRelay()
                 try testMessageThumbnail()
                 try testFileProtocol()
                 print("PASS files-direct-v1 signal binding + permissions + ICE/SDP filters + framing")
