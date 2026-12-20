@@ -30,7 +30,7 @@ struct DotGmailPanel: View {
                 if let preview { mailPreview(preview) } else { search }
             }
         }
-        .page(style).navigationTitle(pick ? "Gmail 邮件" : "服务授权")
+        .page(style).navigationTitle("Gmail 邮件")
         .toolbar {
             ToolbarItem(placement:.topBarTrailing) {
                 if request != nil { ProgressView() }

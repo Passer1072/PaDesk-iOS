@@ -101,6 +101,9 @@ struct DeviceDetails: View {
                         }.listRowBackground(style.panel)
                     }
                     Section {
+                        if !accountOnly && device.id != desk.me.id {
+                            NavigationLink("清理会话内容") { ConversationCleanup(desk:desk,device:device) }
+                        }
                         if own && device.id != desk.me.id {
                             if desk.user.history_sync == 1 {
                                 Button("远程下线") { risk = .logout }

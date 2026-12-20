@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-private func dotID(_ value: String) throws -> String {
+func dotID(_ value: String) throws -> String {
     guard (1...128).contains(value.utf8.count),
           value.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 })
     else { throw PaError.mismatch }
@@ -218,12 +218,14 @@ struct DotMessage: Decodable, Identifiable {
     let id, created_at: Int
     let task_id, role, content: String
     var task: DotTask
+    var thread_id: String? = nil
 }
 struct DotPost: Encodable {
     let client_id, text: String
     let task_id, project_id: String?
     let reference: DotReference?
     let gmail_binding_id: String?
+    var thread_id: String? = nil
 }
 
 extension API {
@@ -288,7 +290,7 @@ extension API {
 // A separate account timeline. No friend selection, receipts, history sync or signaling.
 @MainActor @Observable
 final class DotSession {
-    private struct Page: Decodable { let messages: [DotMessage]; let more: Bool }
+    private struct Page: Decodable { let messages: [DotMessage]; let more: Bool; let thread_id: String? }
     private struct Changes: Decodable {
         struct Change: Decodable { let task_id, status: String }
         let cursor: Int
@@ -317,15 +319,104 @@ final class DotSession {
     private var cursor = 0
     private var retry: DotPost?
     private var requested = false
+    private struct Draft {
+        let text: String
+        let reply: DotMessage?
+        let project: DotProject?
+        var reference: DotReference?
+        var mail: Bool
+        var binding: String?
+        var retry: DotPost?
+    }
+    private var drafts: [String:Draft] = [:]
+    private(set) var threads: [DotThread] = [.main]
+    private(set) var threadID = "default"
+    private(set) var roomID = UUID()
+    private var threadRequest = UUID()
+    private var creation: (title:String,id:String)?
+    private(set) var legacyThreads = false
+    var currentThread: DotThread { threads.first { $0.id == threadID } ?? .main }
 
     init(api: API) { self.api = api }
 
+    private func activate(_ id: String) {
+        guard id != threadID, active, !sending else { return }
+        if !text.isEmpty || reply != nil || project != nil || reference != nil || retry != nil {
+            drafts[threadID] = Draft(text:text,reply:reply,project:project,reference:reference,
+                                     mail:mailStaged,binding:mailBinding,retry:retry)
+        }
+        let saved = drafts.removeValue(forKey:id)
+        threadID = id
+        roomID = UUID()
+        messages = []
+        loaded = false
+        more = false
+        notice = nil
+        reply = saved?.reply
+        text = saved?.text ?? ""
+        project = saved?.project.flatMap { p in projects.first { $0.id == p.id } }
+        reference = saved?.reference
+        mailBinding = saved?.binding
+        mailStaged = saved?.mail ?? false
+        retry = saved?.retry
+        loading = false
+        requested = false
+    }
+    func selectThread(_ id: String) async throws {
+        guard active, !sending, threads.contains(where:{ $0.id == id && !$0.archived }) else {
+            throw PaError.invalid("发送期间无法切换，已归档会话请先恢复")
+        }
+        activate(id)
+        await refresh()
+    }
+    func reloadThreads() async throws {
+        let ticket = UUID()
+        threadRequest = ticket
+        let list: [DotThread]
+        do { list = try await api.dotThreads() }
+        catch PaError.api(404,_) where threadID == "default" {
+            if threadRequest == ticket { legacyThreads = true }
+            return
+        }
+        guard active, ticket == threadRequest else { return }
+        legacyThreads = false
+        threads = list
+        if !sending && !list.contains(where:{ $0.id == threadID && !$0.archived }) {
+            activate("default")
+            await refresh()
+        }
+    }
+    func createThread(_ input: String) async throws {
+        guard active, !sending else { throw PaError.noAccess }
+        let title = try DotThread.clean(input)
+        if creation?.title != title { creation = (title,Wire.id()) }
+        guard let creation else { throw PaError.mismatch }
+        let row = try await api.dotCreateThread(title:title,request:creation.id)
+        guard active else { throw CancellationError() }
+        self.creation = nil
+        threadRequest = UUID()
+        threads.removeAll { $0.id == row.id }
+        threads.insert(row,at:0)
+        try await selectThread(row.id)
+    }
+    func changeThread(_ row: DotThread,title: String? = nil,archived: Bool? = nil) async throws {
+        guard active, !sending else { throw PaError.noAccess }
+        let changed = try await api.dotChangeThread(row,title:title,archived:archived)
+        guard active else { throw CancellationError() }
+        threadRequest = UUID()
+        threads = threads.map { $0.id == changed.id && $0.revision <= changed.revision ? changed : $0 }
+        if changed.id == threadID && changed.archived { try await selectThread("default") }
+    }
+
     var mailDraft: DotMailDraft? {
         guard active, !sending, retry == nil, reference == nil, reply == nil, project == nil else { return nil }
-        return DotMailDraft(owner:owner,text:text,reply:reply?.id,project:project?.id)
+        return DotMailDraft(owner:owner,thread:roomID,text:text,reply:reply?.id,project:project?.id)
     }
     func invalidate() {
         active = false
+        roomID = UUID()
+        drafts.removeAll()
+        messages = []
         reference = nil
         text = ""
         reply = nil
@@ -333,6 +424,12 @@ final class DotSession {
     }
     func clearMail() {
         if mailStaged { reference = nil }
+        for id in Array(drafts.keys) where drafts[id]?.mail == true {
+            drafts[id]?.reference = nil
+            drafts[id]?.binding = nil
+            drafts[id]?.mail = false
+            drafts[id]?.retry = nil
+        }
     }
     func currentMail(_ status: DotMailStatus) -> Bool {
         !mailStaged || (status.usable && status.binding_id == mailBinding)
@@ -362,8 +459,17 @@ final class DotSession {
         let body = text.trimmingCharacters(in:.whitespacesAndNewlines)
         guard active, !sending, !body.isEmpty else { return }
         guard body.utf8.count <= 16000 else { throw PaError.invalid("任务内容超过 16000 字节，请分段发送") }
+        guard currentThread.id == threadID, !currentThread.archived else {
+            throw PaError.invalid("请先恢复会话")
+        }
         sending = true
-        defer { sending = false }
+        defer {
+            sending = false
+            if active && (currentThread.id != threadID || currentThread.archived) {
+                activate("default")
+                Task { await refresh() }
+            }
+        }
         let task = try reply.map { try dotID($0.task_id) }
         let projectID = try task == nil ? project.map { try dotID($0.id) } : nil
         if mailStaged {
@@ -381,7 +487,8 @@ final class DotSession {
         }
         if retry?.text != body || retry?.task_id != task || retry?.project_id != projectID {
             retry = DotPost(client_id:Wire.id(),text:body,task_id:task,project_id:projectID,reference:reference,
-                            gmail_binding_id:mailStaged ? mailBinding : nil)
+                            gmail_binding_id:mailStaged ? mailBinding : nil,
+                            thread_id:threadID == "default" ? nil : threadID)
         }
         guard let post = retry else { return }
         let replyID: Reply
@@ -404,15 +511,28 @@ final class DotSession {
         let updated = try await api.dotSave(value)
         adopt(updated)
     }
+    func reloadProjects() async throws {
+        guard active else { throw CancellationError() }
+        let values = try await api.dotProjects()
+        guard active else { throw CancellationError() }
+        projects = values
+        if let project {
+            self.project = values.first { $0.id == project.id }
+        }
+    }
     private func adopt(_ p: DotProfile) {
         if p.revision >= (profile?.revision ?? 0) { profile = p }
     }
     private func page(before: Int? = nil) async throws -> Page {
-        let path = "/padot/messages?limit=40" + (before.map { "&before=\($0)" } ?? "")
+        let requestedRoom = roomID
+        let suffix = threadID == "default" ? "" : "&thread_id=" + (try Wire.checked(threadID))
+        let path = "/padot/messages?limit=40" + suffix + (before.map { "&before=\($0)" } ?? "")
         let p: Page = try await api.call("GET",path)
+        guard requestedRoom == roomID else { throw CancellationError() }
+        guard (p.thread_id ?? "default") == threadID else { throw PaError.mismatch }
         var previous = 0
         for m in p.messages {
-            guard m.id > previous, m.id < (before ?? .max), m.task_id == m.task.id,
+            guard (m.thread_id ?? "default") == threadID, m.id > previous, m.id < (before ?? .max), m.task_id == m.task.id,
                   m.role == "user" || m.role == "assistant" else { throw PaError.mismatch }
             previous = m.id
         }
@@ -422,8 +542,9 @@ final class DotSession {
     func refresh(force: Bool = true, earlier: Bool = false) async {
         guard active else { return }
         guard !loading else { requested = requested || force; return }
+        let generation = roomID
         loading = true
-        defer { loading = false }
+        defer { if generation == roomID { loading = false } }
         do {
             if earlier, more, let first = messages.first?.id {
                 let p = try await page(before:first)
@@ -432,26 +553,31 @@ final class DotSession {
             } else {
                 try await update(force:force || !loaded || notice != nil)
             }
-            while requested {
+            while requested && generation == roomID {
                 requested = false
                 try await update(force:true)
             }
-            notice = nil
+            if generation == roomID { notice = nil }
         } catch {
-            if !Task.isCancelled { notice = error.localizedDescription }
+            if !Task.isCancelled && generation == roomID { notice = error.localizedDescription }
         }
     }
     private func update(force: Bool) async throws {
+        let generation = roomID
         let changes: Changes = try await api.call("GET","/padot/events?after=\(cursor)")
+        guard generation == roomID else { throw CancellationError() }
+        if force || changes.events.contains(where:{ $0.status == "threads" }) {
+            try await reloadThreads()
+        }
+        guard generation == roomID else { throw CancellationError() }
         if force || changes.events.contains(where: { $0.status == "projects" }) {
-            struct Projects: Decodable { let projects: [DotProject] }
-            let result: Projects = try await api.call("GET","/padot/projects")
-            projects = result.projects
+            try await reloadProjects()
         }
         if force || changes.events.contains(where: { $0.status == "profile" }) {
             adopt(try await api.dotProfile())
         }
         let changed = Set(changes.events.map(\.task_id).filter { !$0.isEmpty })
+        guard generation == roomID else { throw CancellationError() }
         if force || !changed.isEmpty {
             var p = try await page()
             var latest = p.messages
@@ -471,6 +597,7 @@ final class DotSession {
                 tasks[task.id] = current
                 retained[i].task = current
             }
+            guard generation == roomID else { throw CancellationError() }
             if retained.isEmpty { more = p.more }
             messages = retained + latest
             loaded = true

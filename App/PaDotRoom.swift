@@ -47,6 +47,7 @@ struct PaDotRoom: View {
     @State private var busy = false
     @State private var exporting = false
     @State private var choosingReference = false
+    @State private var importRoom: UUID?
     @State private var document: DotExport?
     @State private var name = ""
     @FocusState private var focused: Bool
@@ -74,14 +75,15 @@ struct PaDotRoom: View {
             ToolbarItem(placement:.principal) {
                 Button { panel = .choices } label: {
                     VStack(spacing:1) {
-                        Text("PaDot").font(.headline).foregroundStyle(style.ink)
+                        Text(verbatim:"PaDot · " + model.currentThread.title).font(.headline).foregroundStyle(style.ink).lineLimit(1)
                         Text(verbatim:model.profile?.caption ?? "模型与预设").lineLimit(1).font(.caption)
                     }
-                }.accessibilityLabel("模型与预设")
+                }.accessibilityLabel("模型与预设").accessibilityValue(Text(verbatim:model.currentThread.title))
             }
             ToolbarItem(placement:.topBarTrailing) {
                 Menu {
                     Button("刷新任务",systemImage:"arrow.clockwise") { Task { await model.refresh() } }
+                    Button("会话管理",systemImage:"bubble.left.and.bubble.right") { panel = .threads }
                     Button("模型与预设",systemImage:"slider.horizontal.3") { panel = .choices }
                     Button("服务授权",systemImage:"person.badge.key") { panel = .services }
                     Button("用量与并发",systemImage:"gauge.with.dots.needle.33percent") { panel = .usage }
@@ -96,12 +98,9 @@ struct PaDotRoom: View {
                     case .choices: DotPreferenceView(model:model)
                     case .usage: DotUsageView(api:model.api)
                     case .schedules: DotScheduleView(api:model.api,projects:model.projects)
-                    case .services,.email:
-                        DotGmailPanel(model:model,pick:item == .email) {
-                            compactOpen = false
-                            panel = nil
-                            focused = true
-                        }.id(ObjectIdentifier(model))
+                    case .services: DotServiceHub(model:model,staged:finishMail).id(ObjectIdentifier(model))
+                    case .email: DotGmailPanel(model:model,pick:true,staged:finishMail).id(ObjectIdentifier(model))
+                    case .threads: DotThreadPanel(model:model) { panel = nil; compactOpen = false }
                     }
                 }
                 .navigationBarTitleDisplayMode(.inline)
@@ -115,13 +114,23 @@ struct PaDotRoom: View {
             Button("确认",role:choice.destructive ? .destructive : nil) { perform(choice.action) }
         } message: { choice in Text(verbatim:choice.summary) }
         .messageAlert($issue)
+        .onChange(of:model.roomID) { _,_ in
+            follow = true
+            highlighted = nil
+            decision = nil
+            focused = false
+            choosingReference = false
+            if panel == .email || panel == .services { panel = nil }
+        }
         .fileImporter(isPresented:$choosingReference,allowedContentTypes:[.plainText,.commaSeparatedText,
             UTType(filenameExtension:"md") ?? .text]) { result in
             perform(refresh:false) {
                 let url = try result.get()
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                model.reference = try await DotReference.load(url)
+                let ref = try await DotReference.load(url)
+                guard model.active, importRoom == model.roomID, model.reference == nil else { return }
+                model.reference = ref
             }
         }
         .fileExporter(isPresented:$exporting,document:document,contentType:.data,defaultFilename:name) { outcome in
@@ -138,6 +147,11 @@ struct PaDotRoom: View {
         }
     }
 
+    private func finishMail() {
+        compactOpen = false
+        panel = nil
+        focused = true
+    }
     private func toggle(_ wide: Bool) {
         focused = false
         withAnimation(reduceMotion ? nil : .easeInOut(duration:0.2)) {
@@ -153,7 +167,7 @@ struct PaDotRoom: View {
                 if let notice = model.notice {
                     StatusLine(message:notice) { Task { await model.refresh() } }.padding(.horizontal)
                 }
-                timeline(scroll)
+                timeline(scroll).id(model.roomID)
                 composer
             }
             .frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -368,7 +382,7 @@ struct PaDotRoom: View {
             }
             HStack(alignment:.bottom,spacing:4) {
                 if model.reference == nil {
-                    Button { choosingReference = true } label: { Image(systemName:"paperclip").iconButton("添加参考资料") }
+                    Button { importRoom = model.roomID; choosingReference = true } label: { Image(systemName:"paperclip").iconButton("添加参考资料") }
                         .disabled(busy || model.sending)
                         .accessibilityHint("仅本次任务使用，支持最多 32000 字节的 UTF-8 文本、Markdown 或 CSV")
                     Button { focused = false; panel = .email } label: {
@@ -388,7 +402,14 @@ struct PaDotRoom: View {
                 TextField(model.reply == nil ? "交给 PaDot…" : "补充这项任务…",text:$model.text,axis:.vertical)
                     .lineLimit(1...(height == .compact ? 2 : 5)).focused($focused)
                     .frame(minHeight:44).accessibilityLabel("PaDot 任务")
-                Button { follow = true; perform(refresh:false) { try await model.submit() } } label: {
+                Button {
+                    let room = model.roomID
+                    follow = true
+                    perform(refresh:false) {
+                        guard room == model.roomID else { throw PaError.invalid("会话已切换，请确认草稿") }
+                        try await model.submit()
+                    }
+                } label: {
                     if model.sending { ProgressView().frame(width:44,height:44) }
                     else { Image(systemName:"arrow.up.circle.fill").font(.title).iconButton("发送给 PaDot") }
                 }.disabled(busy || model.sending || model.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)

@@ -33,6 +33,8 @@ private actor DotFixture: ControlTransport {
             return try json(["models":rows,"sources":sources,"configured":["test"]] as [String:Any])
         case "GET /padot/projects":
             return try json(["projects":[["id":"p","name":"草稿","mode":"manual","share_summary":false]]])
+        case "GET /padot/threads":
+            return (404,Data())
         case "GET /padot/profile","PATCH /padot/profile":
             if method == "PATCH" && data?["monthly_micros"] != nil {
                 try expect(data?.count == 3 && data?["revision"] as? Int == 2)
@@ -88,6 +90,7 @@ private actor DotFixture: ControlTransport {
 @MainActor
 func testPaDot(_ root: URL) async throws {
     try await testDotMail()
+    try await testDotServices()
     let fixture = DotFixture()
     let api = try API(fixture).authenticated(fixture.token)
     let session = DotSession(api:api)

@@ -65,6 +65,7 @@ actor ChatDatabase {
         CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY NOT NULL, peer TEXT NOT NULL,
             seq INTEGER NOT NULL UNIQUE, packet BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS thread ON chats(peer,seq);
+        CREATE TABLE IF NOT EXISTS local_clears(peer TEXT PRIMARY KEY NOT NULL, through_seq INTEGER NOT NULL);
         """
         let result = sqlite3_exec(db, sql, nil, nil, nil)
         guard result == SQLITE_OK else { sqlite3_close_v2(db); throw error(result) }
@@ -147,10 +148,12 @@ actor ChatDatabase {
         let peer = peer ?? filter.peer
         var sql = "SELECT id,peer,seq,packet FROM chats WHERE seq<?"
         var args: [Binding] = [.number(before > 0 ? before : Int.max)]
+        let boundary = try peer.map { try clearedThrough($0) } ?? 0
         if let peer { sql += " AND peer=?"; args.append(.text(try tag(peer, "p"))) }
         return try statement(sql + " ORDER BY seq DESC", args) { stmt in
             var result = [ChatRow]()
             while let (row, bytes) = try next(stmt) {
+                if row.message.retracted && row.message.seq <= boundary { continue }
                 guard filter.includes(row, bytes: bytes), row.matches(query) else { continue }
                 if result.count == limit { return LocalPage(rows: result.reversed(), hasMore: true) }
                 result.append(row)
@@ -181,8 +184,12 @@ actor ChatDatabase {
     func merge(_ rows: [ChatRow], expected: Int? = nil) throws -> [ChatRow] {
         guard expected == nil || expected == generation else { throw CancellationError() }
         return try transaction {
-            try rows.map { value in
+            var limits = [String:Int]()
+            return try rows.compactMap { value -> ChatRow? in
                 try Task.checkCancellation()
+                let peer = try value.message.peer(device)
+                if limits[peer] == nil { limits[peer] = try clearedThrough(peer) }
+                guard value.message.seq > (limits[peer] ?? 0) else { return nil }
                 try save(value)
                 guard let saved = try row(value.id) else { throw PaError.mismatch }
                 return saved
@@ -237,20 +244,45 @@ actor ChatDatabase {
         }
         return Preview(summary: summary, revision: revision, filter: selection, owner: owner, device: device)
     }
-    func clear(_ preview: Preview) throws {
+    /// Local-only high water mark. Old cloud pages and peer backfills cannot undo a deliberate clear.
+    func clearedThrough(_ peer: String) throws -> Int {
+        try statement("SELECT COALESCE(MAX(through_seq),0) FROM local_clears WHERE peer=?",
+                      [.text(tag(peer, "p"))]) { stmt in
+            let rc = sqlite3_step(stmt)
+            guard rc == SQLITE_ROW else { throw error(rc) }
+            return Int(sqlite3_column_int64(stmt, 0))
+        }
+    }
+    func allowCloudRestore(_ peer: String) throws {
+        try transaction { try run("DELETE FROM local_clears WHERE peer=?", [.text(tag(peer, "p"))]) }
+        generation &+= 1
+    }
+    func clear(_ preview: Preview, conversation: String? = nil) throws {
         guard preview.revision == revision, preview.owner == owner, preview.device == device else {
             throw PaError.invalid("聊天记录已变化，请重新确认")
+        }
+        if let conversation {
+            let f = preview.filter
+            guard conversation != device, f.peer == conversation, f.ids == nil, f.kind == nil,
+                  f.since == nil, f.until == nil, f.minBytes == 0 else { throw PaError.mismatch }
         }
         try transaction {
             try run("CREATE TEMP TABLE IF NOT EXISTS removals(id TEXT PRIMARY KEY NOT NULL)")
             try run("DELETE FROM removals")
-            var count = 0
+            var count = 0, boundary = 0
             try iterate(preview.filter) { row, _ in
+                boundary = max(boundary, row.message.seq)
                 guard !row.message.retracted else { return }
                 try run("INSERT INTO removals VALUES(?)", [.text(tag(row.id, "m"))])
                 count += 1
             }
             guard count == preview.summary.count else { throw PaError.mismatch }
+            if let conversation, boundary > 0 {
+                try run("""
+                    INSERT INTO local_clears(peer,through_seq) VALUES(?,?) ON CONFLICT(peer)
+                    DO UPDATE SET through_seq=max(through_seq,excluded.through_seq)
+                    """, [.text(tag(conversation,"p")), .number(boundary)])
+            }
             try run("DELETE FROM chats WHERE id IN (SELECT id FROM removals)")
             try run("DELETE FROM removals")
         }

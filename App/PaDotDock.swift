@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum DotPanel: String, Identifiable {
-    case choices, usage, schedules, services, email
+    case choices, usage, schedules, services, email, threads
     var id: String { rawValue }
 }
 
@@ -120,6 +120,7 @@ struct DotDock: View {
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:0) {
                     if tab == .preferences {
+                        option("会话管理","bubble.left.and.bubble.right",.threads)
                         option("模型与预设","slider.horizontal.3",.choices)
                         option("服务授权","person.badge.key",.services)
                         option("用量与并发","gauge.with.dots.needle.33percent",.usage)

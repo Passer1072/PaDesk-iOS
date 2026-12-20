@@ -95,6 +95,7 @@ private struct Conversations: View {
     @State private var invite = false
     @State private var details: Device?
     @State private var managing: Device?
+    @State private var cleanup: Device?
     @State private var expandedOwner: String?
     private var term: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
     private var large: Bool { textSize >= .xxLarge }
@@ -193,6 +194,14 @@ private struct Conversations: View {
             .sheet(isPresented: $invite) { Invitations(desk: desk) }
             .sheet(item: $details) { DeviceDetails(desk: desk, device: $0) }
             .sheet(item: $managing) { DeviceDetails(desk: desk, device: $0, managingFriend: true) }
+            .sheet(item: $cleanup) { device in
+                NavigationStack {
+                    ConversationCleanup(desk:desk, device:device)
+                        .toolbar {
+                            ToolbarItem(placement:.cancellationAction) { Button("关闭") { cleanup = nil } }
+                        }
+                }
+            }
             .onChange(of: desk.selectedPeer) { _, id in
                 guard let id, let device = desk.peers[id] else { return }
                 expandedOwner = device.user_id == desk.user.id ? nil : device.user_id
@@ -327,18 +336,21 @@ private struct Conversations: View {
             .accessibilityLabel(Text(verbatim:"\(desk.ownerLabel(device))，\(name)，\(device.platform)"))
             .accessibilityValue(Text(verbatim:flags))
             .accessibilityHint(Text(preferred ? "点好友时默认打开此会话" : "打开此会话"))
-            Menu {
-                Button(thread?.pinned == true ? "取消置顶" : "置顶",systemImage:"pin") {
-                    desk.perform {
-                        try await desk.api.pin(id, pinned: thread?.pinned != true)
-                        try await desk.refreshThreads()
-                    }
-                }
-                Button("设备详情", systemImage:"info.circle") { details = device }
-                if nested { Button("管理好友", systemImage:"person") { managing = device } }
-            } label: { Image(systemName:"ellipsis").iconButton("\(name)的会话操作") }
+            .contextMenu { actions(device, thread:thread) }
+            Menu { actions(device, thread:thread) } label: { Image(systemName:"ellipsis").iconButton("\(name)的会话操作") }
             .buttonStyle(.borderless)
         }.listRowBackground(style.card)
+    }
+    @ViewBuilder private func actions(_ device: Device, thread: Conversation?) -> some View {
+        Button(thread?.pinned == true ? "取消置顶" : "置顶",systemImage:"pin") {
+            desk.perform {
+                try await desk.api.pin(device.id, pinned: thread?.pinned != true)
+                try await desk.refreshThreads()
+            }
+        }
+        Button("设备详情", systemImage:"info.circle") { details = device }
+        if device.user_id != desk.user.id { Button("管理好友", systemImage:"person") { managing = device } }
+        Button(role:.destructive) { cleanup = device } label: { Label("清理会话内容",systemImage:"trash") }
     }
 }
 

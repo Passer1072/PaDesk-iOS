@@ -105,6 +105,7 @@ extension API {
 // Scope a selection to the current authenticated client and the draft that opened the picker.
 struct DotMailDraft: Equatable {
     let owner: UUID
+    let thread: UUID
     let text: String
     let reply: Int?
     let project: String?
