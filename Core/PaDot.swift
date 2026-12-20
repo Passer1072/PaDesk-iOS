@@ -191,6 +191,7 @@ struct DotTask: Decodable, Identifiable {
     }
     let id, status, result: String
     let artifacts: [DotArtifact]
+    let updated_at: Int?
     let approval: DotApproval?
     let reference_name: String?
     let children: [Child]
@@ -293,7 +294,10 @@ final class DotSession {
         let events: [Change]
     }
     let api: API
-    private(set) var messages: [DotMessage] = []
+    private(set) var messages: [DotMessage] = [] {
+        didSet { index = DotRoomIndex(messages) }
+    }
+    private(set) var index = DotRoomIndex([])
     private(set) var more = false
     private(set) var loaded = false
     private(set) var sending = false
@@ -310,6 +314,15 @@ final class DotSession {
     private var requested = false
 
     init(api: API) { self.api = api }
+
+    // Copy only the user's text to a fresh draft. Never replay metadata, files or a failed post.
+    func reedit(_ task: String) throws {
+        guard !sending, retry == nil, text.isEmpty, reply == nil, project == nil, reference == nil else {
+            throw PaError.invalid("请先处理输入框中的草稿或附件")
+        }
+        guard let prompt = index.prompts[task] else { throw PaError.invalid("这项任务已更新，请刷新后查看") }
+        text = prompt
+    }
 
     func submit() async throws {
         struct Reply: Decodable { let task_id: String }

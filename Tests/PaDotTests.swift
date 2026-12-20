@@ -50,8 +50,12 @@ private actor DotFixture: ControlTransport {
             stage += 1
             return try json(["messages":stage == 1 ? [row(2),row(3)] : [row(3),row(4)],"more":true])
         case "GET /padot/messages?limit=40&before=2":
-            return try json(["messages":[row(1,status:"running")],"more":false])
-        case "GET /padot/tasks/t1": return try json(task(1,status:"cancelled"))
+            var message = row(1,status:"running")
+            var approval = task(1,status:"running")
+            approval["updated_at"] = 99
+            message["task"] = approval
+            return try json(["messages":[message],"more":false])
+        case "GET /padot/tasks/t1": return try json(task(1,status:"failed"))
         case "POST /padot/messages":
             if posts.count < 2 {
                 try expect(data?["task_id"] as? String == "t3" && data?["project_id"] == nil)
@@ -91,7 +95,21 @@ func testPaDot(_ root: URL) async throws {
     try expect(!session.more && session.messages.map(\.id) == [1,2,3])
     await session.refresh(force:false)
     try expect(session.messages.map(\.id) == [1,2,3,4] && !session.more)
-    try expect(session.messages[0].task.status == "cancelled")
+    try expect(session.messages[0].task.status == "failed")
+    let beforeEdit = await fixture.calls.count
+    try session.reedit("t1")
+    try expect(session.text == "任务 1" && session.reply == nil && session.reference == nil)
+    session.text = "草稿"
+    try reject { try session.reedit("t1") }
+    try expect(session.text == "草稿")
+    session.text = ""
+    session.project = session.projects.first
+    try reject { try session.reedit("t1") }
+    session.project = nil
+    try reject { try session.reedit("t2") }
+    let afterEdit = await fixture.calls.count
+    try expect(beforeEdit == afterEdit)
+    try testDotIndex()
     session.reply = session.messages[2]
     session.text = "补充"
     let fileURL = root.appendingPathComponent("资料.md")
@@ -168,4 +186,31 @@ func testPaDot(_ root: URL) async throws {
     let after = await fixture.calls.count
     try expect(after == count)
     print("PASS PaDot paging + references + retries + profile + live/legacy catalogs + price units + controls + schedules + artifacts")
+}
+
+private func testDotIndex() throws {
+    let trailer = "答复\n\n资料来源\n[1] https://example.org"
+    let answer = DotAnswer(trailer)
+    try expect(answer.body == "答复" && answer.sources == "[1] https://example.org")
+    for text in ["单一正文", "介绍\n\n资料来源\n下一章", "参考\n\n资料来源\n[] 空编号"] {
+        try expect(DotAnswer(text).body == text && DotAnswer(text).sources == nil)
+    }
+    var calendar = Calendar(identifier:.gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT:0)!
+    let file = DotArtifact(id:"picture",name:"example.jpg",size:4)
+    let a = DotTask(id:"a",status:"failed",result:trailer,artifacts:[file],updated_at:90_000,
+                    approval:nil,reference_name:nil,children:[])
+    let b = DotTask(id:"b",status:"failed",result:"",artifacts:[],updated_at:nil,
+                    approval:nil,reference_name:"a.txt",children:[])
+    func msg(_ id: Int,_ time: Int,_ task: DotTask,_ body: String,_ role: String = "user") -> DotMessage {
+        DotMessage(id:id,created_at:time,task_id:task.id,role:role,content:body,task:task)
+    }
+    let index = DotRoomIndex([msg(1,85_000,a,"原问题"),msg(2,85_900,a,"补充"),
+                              msg(3,86_000,a,trailer,"assistant"),msg(4,86_400,b,"资料")],calendar:calendar)
+    try expect(index.moments == [1,2,4] && index.latest == [3,4])
+    try expect(index.activity.first?.rows.map(\.id) == ["a","b"])
+    let first = index.activity.first?.rows.first
+    try expect(first?.first.id == 1 && first?.title == "原问题" && first?.detail == "答复")
+    try expect(index.prompts == ["a":"补充"] && index.files.count == 1 && index.files.first?.rows.count == 1)
+    print("PASS PaDot R4 activity + chronology + source folding + file deduplication + draft-only re-edit")
 }
