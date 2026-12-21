@@ -24,7 +24,9 @@ struct PetiteWorkspace: Decodable {
 @MainActor @Observable final class PetiteClient {
     typealias Workspace = PetiteWorkspace
     var state: Workspace?
-    var computer = "", project = "", session = ""
+    var computer = ""
+    var project = ""
+    var session = ""
     var drafts: [String:String] = [:]
     var issue: String?
     var messages: [Workspace.Message] = []
