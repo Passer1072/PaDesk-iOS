@@ -1,0 +1,162 @@
+import Foundation
+
+struct PetiteProvider: Decodable, Identifiable {
+    let id, title, version, status: String
+    let available: Bool
+}
+struct PetiteQuote: Codable, Equatable {
+    let id: String?
+    let role: String?
+    let text: String
+    init(_ m: PetiteWorkspace.Message) {
+        id = m.ref ?? String(m.id)
+        role = m.role
+        var end = m.text.endIndex
+        if m.text.utf8.count > 8192 {
+            end = m.text.startIndex
+            var remaining = 8188
+            while end < m.text.endIndex {
+                remaining -= m.text[end].utf8.count
+                if remaining < 0 { break }
+                end = m.text.index(after:end)
+            }
+        }
+        text = String(m.text[..<end]) + (end == m.text.endIndex ? "" : "…")
+    }
+    enum Keys: CodingKey { case id, role, text }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy:Keys.self)
+        if let number = try? c.decode(Int.self, forKey:.id) { id = String(number) }
+        else { id = try c.decodeIfPresent(String.self, forKey:.id) }
+        role = try c.decodeIfPresent(String.self,forKey:.role)
+        text = try c.decode(String.self,forKey:.text)
+    }
+}
+struct PetiteAttachment: Decodable {
+    let name: String
+    let mime: String?
+    let size: Int64
+    let preview: Data?
+}
+struct PetiteHistoryExtras: Decodable {
+    let attachments: [PetiteAttachment]?
+    let quote: PetiteQuote?
+}
+struct PetiteTrace: Decodable {
+    let id, created_at: Int?
+    let kind: String
+    let title, text, status: String?
+}
+struct PetiteTracePage: Decodable {
+    let events: [PetiteTrace]
+    let more: Bool
+}
+struct PetiteDecision: Decodable {
+    struct Question: Decodable, Identifiable {
+        struct Option: Decodable { let label: String; let description: String? }
+        let id, question: String
+        let header: String?
+        let options: [Option]?
+        let isOther: Bool?
+    }
+    let kind: String
+    let canApprove: Bool?
+    let questions: [Question]?
+    func validate(_ values: [String:String]) -> Bool {
+        guard kind == "question", let questions, !questions.isEmpty, values.count == questions.count,
+              let raw = try? JSONEncoder().encode(values), raw.count <= 16000 else { return false }
+        return questions.allSatisfy { q in
+            guard let v = values[q.id], !v.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return false }
+            return q.isOther == true || (q.options ?? []).isEmpty || q.options?.contains(where:{ $0.label == v }) == true
+        }
+    }
+}
+struct PetiteUpload: Encodable, Equatable {
+    let name, mime: String
+    let data: Data
+}
+struct PetiteDraft: Encodable, Equatable {
+    var provider, model, effort: String?
+    var quote: PetiteQuote?
+    var attachments: [PetiteUpload]?
+    var empty: Bool { provider == nil && model == nil && effort == nil && quote == nil && (attachments ?? []).isEmpty }
+    mutating func append(_ pending: [PetiteUpload]) throws {
+        let files = (attachments ?? []) + pending
+        guard files.count <= 8, files.reduce(0,{ $0 + $1.data.count }) <= 2_000_000 else {
+            throw PaError.invalid("每轮最多 8 个附件，合计最多 2 MB。较大文件请在项目电脑上添加。")
+        }
+        guard files.allSatisfy({ !$0.data.isEmpty && !$0.name.isEmpty && $0.name.utf8.count <= 512 &&
+            $0.name.rangeOfCharacter(from:CharacterSet(charactersIn:"/\\:").union(.controlCharacters)) == nil }) else {
+            throw PaError.invalid("文件为空或文件名无效。")
+        }
+        attachments = files
+    }
+    mutating func remove(at i: Int) {
+        guard attachments?.indices.contains(i) == true else { return }
+        attachments?.remove(at:i)
+        if attachments?.isEmpty == true { attachments = nil }
+    }
+}
+struct PetiteTask: Encodable {
+    let client_id, device_id, project_id, session_id, execution_mode, text: String
+    let extras: PetiteDraft?
+}
+struct PetiteAnswer: Encodable {
+    let task_id, question_id, text: String
+    let answers: [String:String]?
+}
+struct PetiteDotAnswer: Encodable {
+    let client_id, thread_id, reply_to, text: String
+    let answers: [String:String]?
+}
+struct PetiteCommand: Encodable {
+    let device_id, project_id, session_id, method, client_id: String
+    let params: [String:PetiteValue]
+    init(host: PetiteWorkspace.Computer, project: String, session: String, method: String, params: [String:PetiteValue]) throws {
+        let inSession = method.hasPrefix("sessions.") && method != "sessions.search"
+        guard host.supports(method), let p = host.projects.first(where: { $0.id == project }),
+              !inSession || p.sessions.contains(where: { $0.id == session }),
+              params["sessionId"] == nil, params["projectId"] == nil else {
+            throw PaError.invalid("当前原机、项目或会话不支持这项操作。")
+        }
+        device_id = host.id
+        project_id = project
+        session_id = inSession ? session : ""
+        client_id = Wire.id()
+        self.method = method
+        self.params = params
+    }
+}
+typealias PetiteFields = [String:PetiteValue]
+extension Dictionary where Key == String, Value == PetiteValue {
+    func string(_ k: String) -> String { self[k]?.value ?? "" }
+    func yes(_ k: String) -> Bool { if case .bool(true) = self[k] { return true }; return false }
+    func number(_ k: String) -> Double { if case .number(let n) = self[k] { return n }; return 0 }
+    func rows(_ k: String) -> [PetiteFields] { if case .array(let values) = self[k] { return values.map(\.map) }; return [] }
+    func strings(_ k: String) -> [String] { if case .array(let values) = self[k] { return values.map(\.value) }; return [] }
+}
+extension API {
+    func performPetite(_ request: PetiteCommand) async throws -> PetiteFields {
+        struct Start: Decodable { let id: String }
+        struct Reply: Decodable { let id, status: String; let result: PetiteFields?; let error: String? }
+        let start: Start = try await post("/suite/commands",request)
+        guard UUID(uuidString:start.id) != nil else { throw PaError.mismatch }
+        var accepted = false
+        for step in 0..<265 {
+            try await Task.sleep(for:.milliseconds(step < 5 ? 500 : (step < 25 ? 1000 : 2500)))
+            let reply: Reply = try await call("GET","/suite/commands?id=" + start.id)
+            guard start.id == reply.id else { throw PaError.mismatch }
+            switch reply.status {
+            case "offered": continue
+            case "accepted": accepted = true
+            case "done":
+                guard let result = reply.result else { throw PaError.mismatch }
+                return result
+            case "failed": throw PaError.invalid(reply.error ?? "原机未完成操作")
+            case "expired": throw PaError.invalid("此次操作已过期，请在原机核实后再试。")
+            default: throw PaError.invalid("操作结果待核实，请先检查原机。")
+            }
+        }
+        throw PaError.invalid(accepted ? "原机已接收，请到原机核实结果。" : "未收到原机回执。")
+    }
+}

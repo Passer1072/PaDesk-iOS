@@ -190,7 +190,7 @@ private struct Conversations: View {
             .listStyle(.insetGrouped).page(style, clear: true)
             .navigationTitle(petite ? "Petite" : "PaDesk")
             .task(id: phase) {
-                guard phase == .active, desk.padot != nil else { return }
+                guard phase == .active else { return }
                 while !Task.isCancelled {
                     await suite.refresh(desk.api)
                     try? await Task.sleep(for: .seconds(4))
@@ -199,7 +199,7 @@ private struct Conversations: View {
             .searchable(text: $query, prompt:"设备、好友或备注")
             .refreshable {
                 await desk.refresh()
-                if desk.padot != nil { await suite.refresh(desk.api) }
+                await suite.refresh(desk.api)
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -226,7 +226,7 @@ private struct Conversations: View {
                 }
             }
             .navigationDestination(isPresented: $showingDot) {
-                if let padot = desk.padot { PaDotRoom(model: padot) }
+                if let padot = desk.padot { PaDotRoom(model: padot,suite:suite) }
             }
             .sheet(isPresented: $invite) { Invitations(desk: desk) }
             .sheet(item: $details) { DeviceDetails(desk: desk, device: $0) }

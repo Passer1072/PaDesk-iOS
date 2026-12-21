@@ -27,6 +27,23 @@ private struct DotExport: FileDocument {
 
 struct PaDotRoom: View {
     let model: DotSession
+    let suite: PetiteClient
+    @State private var desktopQuestion: PetiteWorkspace.Notice?
+    private func respondTo(_ message: DotMessage) {
+        guard let id = message.task.decision_id else {
+            model.project = nil; model.reply = message; focused = true
+            return
+        }
+        Task {
+            await suite.refresh(model.api)
+            if let question = suite.inbox?.items.first(where:{ $0.decision_id == id && $0.kind == "petite" }) {
+                focused = false
+                desktopQuestion = question
+            } else {
+                model.project = nil; model.reply = message; focused = true
+            }
+        }
+    }
     private struct Decision {
         let title, summary: String
         let destructive: Bool
@@ -91,6 +108,18 @@ struct PaDotRoom: View {
                     Button("用量与并发",systemImage:"gauge.with.dots.needle.33percent") { panel = .usage }
                     Button("定时任务",systemImage:"calendar.badge.clock") { panel = .schedules }
                 } label: { Image(systemName:"ellipsis.circle").iconButton("PaDot 操作") }
+            }
+        }
+        .sheet(item:$desktopQuestion) { notice in
+            NavigationStack {
+                Form {
+                    PetiteDecisionRow(item:notice,client:suite,api:model.api) {
+                        desktopQuestion = nil
+                        Task { await model.refresh() }
+                    }
+                }.page(style).navigationTitle("PaDot · 等你决定")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement:.cancellationAction) { Button("关闭") { desktopQuestion = nil } } }
             }
         }
         .sheet(item:$panel,onDismiss:{ costTask = nil }) { item in
@@ -232,7 +261,7 @@ struct PaDotRoom: View {
                             bubble(message)
                                 .contextMenu {
                                     Button(message.task.decision_id == nil ? "引用" : "答复") {
-                                        model.project = nil; model.reply = message; focused = true
+                                        respondTo(message)
                                     }.disabled(model.mailStaged || model.sending)
                                 }
                             if model.index.latest.contains(message.id) { card(message) }
@@ -278,7 +307,7 @@ struct PaDotRoom: View {
                     .foregroundStyle(task.status == "done" ? style.good : style.accent)
                 Spacer(minLength:2)
                 if task.decision_id != nil {
-                    Button("答复") { model.project = nil; model.reply = message; focused = true }
+                    Button("答复") { respondTo(message) }
                         .frame(minHeight:44).disabled(model.mailStaged || model.sending)
                 }
                 if model.index.prompts[task.id] != nil {
