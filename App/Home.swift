@@ -133,6 +133,11 @@ private struct Conversations: View {
                         }.frame(maxWidth:.infinity, minHeight:54, alignment:.leading).contentShape(Rectangle())
                     }.buttonStyle(.plain).listRowBackground(style.cardHi).accessibilityIdentifier("padot")
                 }
+                if let pending = suite.inbox?.items.filter({ !$0.decision_id.isEmpty }), !pending.isEmpty {
+                    Section("PaDot · 等你决定") {
+                        ForEach(pending) { item in PetiteDecisionRow(item:item,client:suite,api:desk.api) }
+                    }
+                }
                 if petite {
                     PetiteSections(desk: desk, model: suite)
                 } else {
