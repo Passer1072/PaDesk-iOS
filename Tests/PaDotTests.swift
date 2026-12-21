@@ -61,7 +61,9 @@ private actor DotFixture: ControlTransport {
         case "POST /padot/messages":
             try expect(data?["gmail_binding_id"] == nil)
             if posts.count < 2 {
-                try expect(data?["task_id"] as? String == "t3" && data?["project_id"] == nil)
+                try expect(data?["quote_id"] as? Int == 3 && data?["project_id"] == nil)
+                try expect(data?["task_id"] == nil && data?["reply_to"] == nil)
+                try expect(data?["context"] as? [String:String] == ["app":"padesk"])
                 try expect(data?["text"] as? String == "补充")
                 try expect(data?["reference"] as? [String:String] == ["name":"资料.md","text":"一份参考\n"])
             } else {
