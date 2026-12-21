@@ -269,6 +269,8 @@ private struct PetiteSettings: View {
     @Environment(\.dismiss) private var dismiss
     @State private var local = false
     @State private var hours = 24
+    @State private var monthly = ""
+    @State private var perTask = ""
     @State private var provider = "codex"
     @State private var name = ""
     @State private var effort = ""
@@ -280,6 +282,9 @@ private struct PetiteSettings: View {
         return values
     }
     func reload() {
+        let limits = (local ? state.settings["overrides"]?.map[device] : state.settings["defaults"])?.map ?? [:]
+        monthly = PetiteAllowance.display(limits["apiMonthlyMicros"])
+        perTask = PetiteAllowance.display(limits["apiTaskMicros"])
         let p = scope["preferredProvider"]?.value ?? "codex"
         provider = ["codex","antigravity","gemini"].contains(p) ? p : "codex"
         if case .number(let n) = scope["retentionHours"] ?? state.settings["temporary_hours"] ?? .number(24) {
@@ -300,6 +305,12 @@ private struct PetiteSettings: View {
         var next = state.settings
         var overrides = next["overrides"]?.map ?? [:]
         var pref = (local ? overrides[device] : next["defaults"])?.map ?? [:]
+        if !reset {
+            do {
+                pref["apiMonthlyMicros"] = try PetiteAllowance.parse(monthly)
+                pref["apiTaskMicros"] = try PetiteAllowance.parse(perTask)
+            } catch { errorText = error.localizedDescription; return }
+        }
         var models = pref["models"]?.map ?? [:]
         models[provider] = .object(["model":.string(name),"effort":.string(provider == "codex" ? effort : "")])
         pref["models"] = .object(models)
@@ -334,6 +345,15 @@ private struct PetiteSettings: View {
                     if provider == "codex" { TextField("推理强度",text:$effort).textInputAutocapitalization(.never) }
                 }
                 Section("临时会话") { Stepper("保留 \(hours) 小时",value:$hours,in:1...168) }
+                Section {
+                    LabeledContent("每月上限") {
+                        TextField("跟随默认",text:$monthly).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                    }
+                    LabeledContent("单次上限") {
+                        TextField("跟随默认",text:$perTask).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                    }
+                } header: { Text("每台电脑的 API 预算（美元）") }
+                  footer: { Text("留空跟随上级，0 停用 API。仍受账号总预算限制。订阅 CLI 不计入。") }
                 Button("允许任务提醒") { Task {
                     _ = try? await UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound,.badge])
                 }}

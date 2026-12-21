@@ -1,5 +1,21 @@
 import Foundation
 
+enum PetiteAllowance {
+    static func display(_ setting: PetiteValue?) -> String {
+        guard case .number(let n) = setting, n >= 0, n <= 1_000_000_000_000 else { return "" }
+        return NSDecimalNumber(decimal: Decimal(Int64(n)) / 1_000_000).stringValue
+    }
+    static func parse(_ text: String) throws -> PetiteValue? {
+        let v = text.trimmingCharacters(in:.whitespacesAndNewlines).replacingOccurrences(of:",",with:".")
+        if v.isEmpty { return nil }
+        guard v.range(of:"^[0-9]{1,7}(\\.[0-9]{1,6})?$",options:.regularExpression) != nil,
+              let value = Decimal(string:v,locale:Locale(identifier:"en_US_POSIX")), value <= 1_000_000 else {
+            throw PaError.invalid("请输入 0 至 1,000,000 美元，最多 6 位小数，或留空跟随默认设置。")
+        }
+        return .number(NSDecimalNumber(decimal:value * 1_000_000).doubleValue)
+    }
+}
+
 struct PetiteProvider: Decodable, Identifiable {
     let id, title, version, status: String
     let available: Bool

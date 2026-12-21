@@ -15,7 +15,7 @@ struct DotServiceHub: View {
                 } label: { Label("模型服务密钥",systemImage:"key") }
                 NavigationLink {
                     DotServiceEditor(model:model,keys:false)
-                } label: { Label("Petite 项目授权",systemImage:"folder.badge.person.crop") }
+                } label: { Label("独立版 Petite 配对",systemImage:"folder.badge.person.crop") }
             }.listRowBackground(style.card)
         }.page(style).navigationTitle("服务授权")
     }
@@ -43,7 +43,7 @@ private struct DotServiceEditor: View {
             if let issue { Text(verbatim:issue).foregroundStyle(style.warning).listRowBackground(style.card) }
             if keys { providers } else { projects }
         }
-        .page(style).navigationTitle(keys ? "模型服务密钥" : "Petite 项目授权")
+        .page(style).navigationTitle(keys ? "模型服务密钥" : "独立版 Petite 配对")
         .disabled(busy)
         .toolbar {
             ToolbarItem(placement:.topBarTrailing) {
@@ -95,7 +95,8 @@ private struct DotServiceEditor: View {
     }
 
     @ViewBuilder private var projects: some View {
-        Section("连接 Petite 项目") {
+        Section("连接旧版项目") {
+            Text("已批准的同账号设备可直接从左上角进入 Petite，选择电脑和项目。仅旧版独立程序需要配对码。").font(.footnote).foregroundStyle(style.muted)
             if let pair {
                 Text(verbatim:pair.name).font(.headline)
                 Text(verbatim:pair.scope).foregroundStyle(style.muted)

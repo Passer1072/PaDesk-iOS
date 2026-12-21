@@ -1,6 +1,15 @@
 import Foundation
 
 func testPetiteCommands() throws {
+    let limit = try PetiteAllowance.parse("0.000001")
+    try expect(PetiteAllowance.display(limit) == "0.000001")
+    let zero = try PetiteAllowance.parse("0")
+    try expect(PetiteAllowance.display(zero) == "0")
+    let empty = try PetiteAllowance.parse(" ")
+    try expect(PetiteAllowance.display(empty) == "")
+    try reject { _ = try PetiteAllowance.parse("1.0000001") }
+    try reject { _ = try PetiteAllowance.parse("-1") }
+    try reject { _ = try PetiteAllowance.parse("1000001") }
     let raw = """
     {"revision":1,"settings":{"unknown":{"from":"desktop"}},"tasks":[],"computers":[
     {"id":"pc","name":"工作机","platform":"windows","online":true,"petite_v2":true,
