@@ -194,11 +194,19 @@ struct DotTask: Decodable, Identifiable {
     let updated_at: Int?
     let approval: DotApproval?
     let reference_name: String?
+    var decision_id: String? = nil
     let children: [Child]
     var finished: Bool { ["done","cancelled","failed","partial","uncertain"].contains(status) }
     static func label(_ status: String) -> String {
         switch status {
-        case "queued": return "排队中"
+        case "queued": return "后台待处理"
+        case "offered": return "等待电脑接收"
+        case "accepted": return "电脑已接收"
+        case "answered": return "已答复"
+        case "waiting_answer": return "等你决定"
+        case "pc_active": return "电脑处理中"
+        case "cancel_requested": return "正在取消"
+        case "expired": return "已过期"
         case "running": return "执行中"
         case "executing": return "电脑执行中"
         case "waiting_children": return "等待子代理"
@@ -221,6 +229,9 @@ struct DotMessage: Decodable, Identifiable {
     var thread_id: String? = nil
 }
 struct DotPost: Encodable {
+    var quote_id: Int? = nil
+    var reply_to: String? = nil
+    var context: [String:String]? = nil
     let client_id, text: String
     let task_id, project_id: String?
     let reference: DotReference?
@@ -290,6 +301,7 @@ extension API {
 // A separate account timeline. No friend selection, receipts, history sync or signaling.
 @MainActor @Observable
 final class DotSession {
+    var suiteContext = ["app":"padesk"]
     private struct Page: Decodable { let messages: [DotMessage]; let more: Bool; let thread_id: String? }
     private struct Changes: Decodable {
         struct Change: Decodable { let task_id, status: String }
@@ -485,8 +497,12 @@ final class DotSession {
                 throw PaError.invalid("草稿已更改，任务未发送")
             }
         }
-        if retry?.text != body || retry?.task_id != task || retry?.project_id != projectID {
-            retry = DotPost(client_id:Wire.id(),text:body,task_id:task,project_id:projectID,reference:reference,
+        let decision = reply?.task.decision_id
+        let quote = decision == nil ? reply?.id : nil
+        if retry?.text != body || retry?.quote_id != quote || retry?.reply_to != decision ||
+            retry?.context != suiteContext || retry?.project_id != projectID {
+            retry = DotPost(quote_id:quote,reply_to:decision,context:suiteContext,
+                            client_id:Wire.id(),text:body,task_id:nil,project_id:projectID,reference:reference,
                             gmail_binding_id:mailStaged ? mailBinding : nil,
                             thread_id:threadID == "default" ? nil : threadID)
         }

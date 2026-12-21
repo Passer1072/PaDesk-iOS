@@ -92,6 +92,9 @@ private struct Conversations: View {
     @Environment(\.deskStyle) private var style
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var query = ""
+    @State private var petite = false
+    @State private var suite = PetiteClient()
+    @Environment(\.scenePhase) private var phase
     @State private var invite = false
     @State private var details: Device?
     @State private var managing: Device?
@@ -115,18 +118,24 @@ private struct Conversations: View {
         let threads = Dictionary(desk.threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         NavigationStack {
             List {
-                if let padot = desk.padot, term.isEmpty || "PaDot".localizedCaseInsensitiveContains(term) {
-                    Button { showingDot = true } label: {
+                if let padot = desk.padot {
+                    Button {
+                        padot.suiteContext = petite ? suite.context : ["app":"padesk"]
+                        showingDot = true
+                    } label: {
                         HStack(spacing: 12) {
                             DotMark()
                             VStack(alignment: .leading, spacing: 4) {
-                                titleLine("PaDot", pinned: true, unread: 0)
+                                titleLine("PaDot", pinned: true, unread: suite.count)
                                 Text(verbatim: padot.profile?.caption ?? "个人助手")
                                     .lineLimit(1).font(.subheadline).foregroundStyle(style.muted)
                             }
                         }.frame(maxWidth:.infinity, minHeight:54, alignment:.leading).contentShape(Rectangle())
                     }.buttonStyle(.plain).listRowBackground(style.cardHi).accessibilityIdentifier("padot")
                 }
+                if petite {
+                    PetiteSections(desk: desk, model: suite)
+                } else {
                 if let status = desk.status {
                     StatusLine(message: status) { Task { await desk.refresh() } }.listRowBackground(style.card)
                 }
@@ -171,12 +180,35 @@ private struct Conversations: View {
                         }
                     }
                 }
+                }
             }
             .listStyle(.insetGrouped).page(style, clear: true)
-            .navigationTitle("PaDesk")
+            .navigationTitle(petite ? "Petite" : "PaDesk")
+            .task(id: phase) {
+                guard phase == .active, desk.padot != nil else { return }
+                while !Task.isCancelled {
+                    await suite.refresh(desk.api)
+                    try? await Task.sleep(for: .seconds(4))
+                }
+            }
             .searchable(text: $query, prompt:"设备、好友或备注")
-            .refreshable { await desk.refresh() }
+            .refreshable {
+                await desk.refresh()
+                if desk.padot != nil { await suite.refresh(desk.api) }
+            }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Button("PaDesk",systemImage:"bubble.left.and.bubble.right") { petite = false; query = "" }
+                        Button("Petite",systemImage:"chevron.left.forwardslash.chevron.right") { petite = true; query = "" }
+                    } label: {
+                        HStack(spacing:4) {
+                            Image(systemName:petite ? "chevron.left.forwardslash.chevron.right" : "square.grid.2x2")
+                            Text(petite ? "Petite" : "PaDesk")
+                            Image(systemName:"chevron.down").font(.caption2)
+                        }
+                    }.accessibilityLabel("切换应用")
+                }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button { invite = true } label: { Image(systemName:"person.badge.plus").iconButton("添加好友") }
                     Help("会话","点好友进入上次使用的设备，点箭头可先展开设备。搜索时直接显示匹配项。消息只发给选中的设备。点好友旁的更多按钮可改备注或删除好友。")

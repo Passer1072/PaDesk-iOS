@@ -230,6 +230,11 @@ struct PaDotRoom: View {
                                     .font(.caption).foregroundStyle(style.muted).padding(.top,8)
                             }
                             bubble(message)
+                                .contextMenu {
+                                    Button(message.task.decision_id == nil ? "引用" : "答复") {
+                                        model.project = nil; model.reply = message; focused = true
+                                    }.disabled(model.mailStaged || model.sending)
+                                }
                             if model.index.latest.contains(message.id) { card(message) }
                         }
                         .background(highlighted == message.id ? style.accent.opacity(0.14) : .clear,
@@ -272,8 +277,10 @@ struct PaDotRoom: View {
                 Text(verbatim:DotTask.label(task.status)).font(.subheadline.bold())
                     .foregroundStyle(task.status == "done" ? style.good : style.accent)
                 Spacer(minLength:2)
-                Button("补充") { model.project = nil; model.reply = message; focused = true }
-                    .frame(minHeight:44).disabled(model.mailStaged || model.sending)
+                if task.decision_id != nil {
+                    Button("答复") { model.project = nil; model.reply = message; focused = true }
+                        .frame(minHeight:44).disabled(model.mailStaged || model.sending)
+                }
                 if model.index.prompts[task.id] != nil {
                     Button("重新编辑") {
                         do { try model.reedit(task.id); focused = true }
@@ -371,10 +378,10 @@ struct PaDotRoom: View {
         return VStack(spacing:4) {
             if let reply = model.reply {
                 HStack {
-                    Text(verbatim:"沿用原任务设置 · " + reply.content)
+                    Text(verbatim:(reply.task.decision_id == nil ? "引用 · " : "答复 · ") + reply.content)
                         .lineLimit(1).font(.caption).foregroundStyle(style.muted)
                     Spacer()
-                    Button { model.reply = nil } label: { Image(systemName:"xmark").iconButton("取消补充") }
+                    Button { model.reply = nil } label: { Image(systemName:"xmark").iconButton("取消引用") }
                 }
             } else if let project = model.project {
                 HStack {
@@ -411,7 +418,7 @@ struct PaDotRoom: View {
                     } label: { Image(systemName:"folder").iconButton("关联项目") }
                         .disabled(model.mailStaged || model.sending)
                 }
-                TextField(model.reply == nil ? "交给 PaDot…" : "补充这项任务…",text:$model.text,axis:.vertical)
+                TextField(model.reply == nil ? "交给 PaDot…" : "回复这条消息…",text:$model.text,axis:.vertical)
                     .lineLimit(1...(height == .compact ? 2 : 5)).focused($focused)
                     .frame(minHeight:44).accessibilityLabel("PaDot 任务")
                 Button {
