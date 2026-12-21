@@ -1,5 +1,29 @@
 import Foundation
 
+enum PetiteSyntax {
+    enum Kind { case plain, comment, quoted, keyword, number }
+    struct Token { let kind:Kind; let text:String }
+    static let expression = try? NSRegularExpression(pattern: #"(//[^\n]*|#[^\n]*|/\*[\s\S]*?\*/)|("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\x60(?:[^\x60\\\n]|\\.)*\x60)|(\b(?:class|struct|enum|use|impl|let|as|pub|private|public|static|interface|function|fn|func|def|var|val|const|break|case|default|switch|return|import|export|type|package|from|if|else|elif|for|in|of|while|do|try|catch|except|throw|throws|async|await|new|void|int|bool|self|this|true|false|null|nil|True|False|None)\b)|(\b(?:\d+(?:\.\d+)?|0x[\da-fA-F]+)\b)"#)
+    static func tokens(_ text:String) -> [Token] {
+        guard text.utf8.count <= 32768,let expression else { return [Token(kind:.plain,text:text)] }
+        let source = text as NSString
+        var start = 0
+        var result:[Token] = []
+        for m in expression.matches(in:text,range:NSRange(location:0,length:source.length)).prefix(900) {
+            if m.range.location > start {
+                result.append(Token(kind:.plain,text:source.substring(with:NSRange(location:start,length:m.range.location-start))))
+            }
+            let type: Kind = m.range(at:1).location != NSNotFound ? .comment :
+                m.range(at:2).location != NSNotFound ? .quoted :
+                m.range(at:3).location != NSNotFound ? .keyword : .number
+            result.append(Token(kind:type,text:source.substring(with:m.range)))
+            start = NSMaxRange(m.range)
+        }
+        if start < source.length { result.append(Token(kind:.plain,text:source.substring(from:start))) }
+        return result
+    }
+}
+
 enum PetiteAllowance {
     static func display(_ setting: PetiteValue?) -> String {
         guard case .number(let n) = setting, n >= 0, n <= 1_000_000_000_000 else { return "" }

@@ -55,6 +55,8 @@ struct PetiteRoom: View {
     @State private var loading = false
     @State private var anchor: Int?
     @State private var past = false
+    @State private var atEnd = true
+    @State private var unseen = false
     @FocusState private var focused: Bool
 
     private var jobs: [PetiteWorkspace.Job] {
@@ -109,7 +111,7 @@ struct PetiteRoom: View {
             .sheet(isPresented:$turnOptions) { PetiteTools(model:model,api:desk.api,configure:true) }
             .task(id:model.key) {
                 let key = model.key
-                loading = true; past = model.position[key] != nil
+                loading = true; past = model.position[key] != nil; unseen = false; atEnd = !past
                 if !model.session.isEmpty { await model.history(desk.api) }
                 guard model.key == key else { return }
                 loading = false
@@ -120,7 +122,8 @@ struct PetiteRoom: View {
                 if let status, previous != status, let task = jobs.first, task.finished,
                    !task.session_id.isEmpty, !task.temporary {
                     if model.session.isEmpty { model.choose(model.computer,model.project,task.session_id) }
-                    else if !past { Task { await model.history(desk.api) } }
+                    else if !past && atEnd { Task { await model.history(desk.api) } }
+                    else { unseen = true }
                 }
             }
         }
@@ -158,22 +161,33 @@ struct PetiteRoom: View {
                             .id(job.id + job.question_id)
                     }
                     Color.clear.frame(height:1).id("bottom")
+                        .onAppear { atEnd = true; if !past { model.position[model.key] = nil } }
+                        .onDisappear { atEnd = false }
                 }.scrollTargetLayout().padding(12)
             }
             .scrollPosition(id:$anchor,anchor:.top)
             .onChange(of:anchor) { _,value in
-                if let value,!loading { model.position[model.key] = value }
+                if let value,!loading { model.position[model.key] = atEnd && !past ? nil : value }
+            }
+            .onChange(of:model.selectedThread?.history_rev) { before,after in
+                guard let before, let after, before != after, !model.session.isEmpty else { return }
+                guard !past && atEnd && !loading else { unseen = true; return }
+                let key = model.key
+                Task {
+                    await model.history(desk.api)
+                    if key == model.key && atEnd && !past { proxy.scrollTo("bottom",anchor:.bottom) }
+                }
             }
             .onChange(of:model.openJob) { _,job in
                 if job != nil { withAnimation { proxy.scrollTo("bottom",anchor:.bottom) } }
             }
             .scrollDismissesKeyboard(.interactively)
-            .refreshable { past = false; await model.refresh(desk.api); await model.history(desk.api) }
+            .refreshable { past = false; unseen = false; await model.refresh(desk.api); await model.history(desk.api) }
             .overlay(alignment:.bottomTrailing) {
-                if past {
+                if past || unseen {
                     Button("回到最新",systemImage:"arrow.down") {
                         Task {
-                            past = false
+                            past = false; unseen = false
                             await model.history(desk.api)
                             proxy.scrollTo("bottom",anchor:.bottom)
                         }

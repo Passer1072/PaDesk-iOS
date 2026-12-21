@@ -252,7 +252,7 @@ struct PetiteTools: View {
         VStack(alignment:.leading,spacing:10) {
             Button("复制内容",systemImage:"doc.on.doc") { UIPasteboard.general.string = text }.buttonStyle(.borderless)
             ScrollView([.vertical,.horizontal]) {
-                Text(verbatim:text).font(.system(.caption,design:.monospaced)).textSelection(.enabled)
+                PetiteCodeText(text:text)
                     .frame(maxWidth:.infinity,alignment:.leading)
             }.frame(maxHeight:400)
         }

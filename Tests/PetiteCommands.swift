@@ -1,6 +1,12 @@
 import Foundation
 
 func testPetiteCommands() throws {
+    let sample = "let heading = \"标题🙂\" // 保留\nlet value = 42\n"
+    let parts = PetiteSyntax.tokens(sample)
+    try expect(parts.map(\.text).joined() == sample)
+    try expect(parts.filter { $0.kind == .keyword }.count == 2)
+    try expect(parts.contains { $0.kind == .number && $0.text == "42" })
+    try expect(PetiteSyntax.tokens(String(repeating:sample,count:1500)).count == 1)
     let limit = try PetiteAllowance.parse("0.000001")
     try expect(PetiteAllowance.display(limit) == "0.000001")
     let zero = try PetiteAllowance.parse("0")
@@ -13,12 +19,13 @@ func testPetiteCommands() throws {
     let raw = """
     {"revision":1,"settings":{"unknown":{"from":"desktop"}},"tasks":[],"computers":[
     {"id":"pc","name":"工作机","platform":"windows","online":true,"petite_v2":true,
-    "projects":[{"id":"p","name":"One","sessions":[{"id":"s","title":"Draft","model":"example"}]}],
+    "projects":[{"id":"p","name":"One","sessions":[{"id":"s","title":"Draft","model":"example","history_rev":5}]}],
     "commands":["files.list","sessions.fork"]},
     {"id":"old","name":"另一台","platform":"linux","online":true,"projects":[]}]}
     """
     let state = try JSONDecoder().decode(PetiteWorkspace.self,from:Data(raw.utf8))
     let pc = state.computers[0]
+    try expect(pc.projects.first?.sessions.first?.history_rev == 5)
     try expect(pc.supports("sessions.fork") && !state.computers[1].supports("sessions.fork"))
     try expect(state.settings["unknown"]?.map.string("from") == "desktop")
     let project = try PetiteCommand(host:pc,project:"p",session:"s",method:"files.list",params:[:])

@@ -17,6 +17,29 @@ func dotDay(_ date: Date) -> String {
     return year + "\(m)月\(d)日"
 }
 
+struct PetiteCodeText: View {
+    @Environment(\.deskStyle) private var style
+    let text: String
+    var body: some View {
+        Text(value).font(.system(.callout,design:.monospaced)).textSelection(.enabled)
+    }
+    private var value: AttributedString {
+        var result = AttributedString("")
+        for token in PetiteSyntax.tokens(text) {
+            var part = AttributedString(token.text)
+            switch token.kind {
+            case .keyword: part.foregroundColor = style.accent
+            case .quoted: part.foregroundColor = style.good
+            case .number: part.foregroundColor = style.warning
+            case .comment: part.foregroundColor = style.muted
+            case .plain: part.foregroundColor = style.ink
+            }
+            result.append(part)
+        }
+        return result
+    }
+}
+
 struct DotAnswerView: View {
     @Environment(\.deskStyle) private var style
     let original: String
@@ -51,7 +74,20 @@ struct DotAnswerView: View {
         }
     }
 
-    private func line(_ block: DotMarkdown.Block) -> some View {
+    @ViewBuilder private func line(_ block: DotMarkdown.Block) -> some View {
+        if block.kind == .code {
+            let text = block.runs.map(\.text).joined()
+            VStack(alignment:.trailing,spacing:4) {
+                Button("复制代码",systemImage:"doc.on.doc") {
+                    UIPasteboard.general.setItems([["public.utf8-plain-text":text]],options:[.localOnly:true])
+                }.font(.caption).buttonStyle(.borderless)
+                ScrollView(.horizontal) { PetiteCodeText(text:text) }
+            }.padding(10).background(style.card,in:RoundedRectangle(cornerRadius:10))
+        } else {
+            prose(block)
+        }
+    }
+    private func prose(_ block: DotMarkdown.Block) -> some View {
         HStack(alignment:.firstTextBaseline,spacing:7) {
             switch block.kind {
             case .bullet:
@@ -68,8 +104,7 @@ struct DotAnswerView: View {
                     if block.kind == .quote { Capsule().fill(style.accent).frame(width:3) }
                 }
         }
-        .padding(block.kind == .code ? 8 : 0)
-        .background(block.kind == .code ? style.card : .clear,in:RoundedRectangle(cornerRadius:10))
+
     }
 
     private func render(_ block: DotMarkdown.Block) -> AttributedString {

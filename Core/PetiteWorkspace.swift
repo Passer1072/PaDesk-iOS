@@ -4,6 +4,7 @@ struct PetiteWorkspace: Decodable {
     struct Thread: Identifiable, Decodable {
         let id, title: String
         let provider, model, effort: String?
+        let history_rev: Int?
     }
     struct Project: Identifiable, Decodable { let id, name: String; let sessions: [Thread] }
     struct Computer: Identifiable, Decodable {

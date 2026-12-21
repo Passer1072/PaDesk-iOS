@@ -30,6 +30,7 @@ import UserNotifications
     private var revision = 0
     private var retries: [String:(String,String)] = [:]
     private var prior: [String:String] = [:]
+    private var noticeInitialized = false
     var pc: Workspace.Computer? { state?.computers.first { $0.id == computer } }
     var current: Workspace.Project? { pc?.projects.first { $0.id == project } }
     var key: String { [computer,project,session].joined(separator:" ") }
@@ -65,8 +66,9 @@ import UserNotifications
             }
             noticeIds = Set(feed.items.map(\.id))
             inbox = feed
-            if !prior.isEmpty {
-                for job in data.tasks where prior[job.id] != job.status && (job.pending || job.finished) {
+            let fingerprint: (Workspace.Job) -> String = { $0.status + ":" + $0.question_id }
+            if noticeInitialized {
+                for job in data.tasks where prior[job.id] != fingerprint(job) && (job.pending || job.finished) {
                     if prior[job.id] == nil && job.finished { continue }
                     let center = UNUserNotificationCenter.current()
                     if await center.notificationSettings().authorizationStatus == .authorized {
@@ -77,7 +79,8 @@ import UserNotifications
                     }
                 }
             }
-            prior = Dictionary(data.tasks.map { ($0.id,$0.status) },uniquingKeysWith:{ _,new in new })
+            prior = Dictionary(data.tasks.map { ($0.id,fingerprint($0)) },uniquingKeysWith:{ _,new in new })
+            noticeInitialized = true
             guard ticket == refreshGeneration else { return }
             state = data
             if pc?.api_inference_v1 != true { apiMode = false }
