@@ -126,5 +126,42 @@ func testChatStorage(_ root: URL) async throws {
     let imported = try await db.restore(from: backup, drive: drive, me: me, roster: roster)
     let withdrawn = try await db.row(m.id)
     try expect(imported == count - 1 && withdrawn?.message.retracted == true && withdrawn?.body == nil)
+    let side = Payload(id:Wire.id(),from:sibling.id,to:me.id,kind:.text,text:"另一个设备")
+    let sideRow = ChatRow(message:Message(id:side.id,seq:1,from:sibling.id,to:me.id,body:"",transfer_id:nil,
+        created_at:Wire.now,read_at:nil,retracted:false),body:side)
+    _ = try await db.merge([sideRow])
+    try await vault.save(Draft(text:"仍在编辑"),.drafts,peer.id)
+    try await vault.save("pending",.outbox,peer.id)
+    try await vault.save("paused",.transfers,peer.id)
+    let snapshot = try await db.preview(LocalSelection(peer:peer.id))
+    try expect(snapshot.summary.count == count - 1 && snapshot.summary.localOnly > 0)
+    do { try await db.clear(snapshot,conversation:sibling.id); throw CheckFailure(line:#line) } catch is PaError {}
+    let prior = await db.generation
+    try await db.clear(snapshot,conversation:peer.id)
+    do { _ = try await db.merge(values,expected:prior); throw CheckFailure(line:#line) } catch is CancellationError {}
+    let reopened = try LocalVault(root:root,me:me,identity:a)
+    let restarted = reopened.chats
+    let boundary = try await restarted.clearedThrough(peer.id)
+    let replay = try await restarted.merge(values)
+    let visible = try await restarted.page(peer:peer.id)
+    let untouched = try await restarted.page(peer:sibling.id)
+    let siblingLimit = try await second.clearedThrough(peer.id)
+    let otherUser = try LocalVault(root:root,me:peer,identity:b)
+    let accountLimit = try await otherUser.chats.clearedThrough(me.id)
+    let keptDraft = try await reopened.load(Draft.self,.drafts,peer.id)
+    let keptTask = try await reopened.load(String.self,.outbox,peer.id)
+    let keptTransfer = try await reopened.load(String.self,.transfers,peer.id)
+    try expect(boundary == values.last?.message.seq && replay.isEmpty && visible.rows.isEmpty)
+    try expect(untouched.rows == [sideRow] && siblingLimit == 0 && accountLimit == 0)
+    try expect(keptDraft?.text == "仍在编辑" && keptTask == "pending" && keptTransfer == "paused")
+    let later = Payload(id:Wire.id(),from:peer.id,to:me.id,kind:.text,text:"新消息")
+    let next = ChatRow(message:Message(id:later.id,seq:boundary+1,from:peer.id,to:me.id,body:"",transfer_id:nil,
+        created_at:Wire.now,read_at:nil,retracted:false),body:later)
+    let received = try await restarted.merge([next])
+    try expect(received == [next])
+    try await restarted.allowCloudRestore(peer.id)
+    let restored = try await restarted.merge([values[0],values[1]])
+    try expect(restored.first?.message.retracted == true && restored.last?.body == values[1].body)
+    print("PASS local conversation cleanup + restart + isolation + drafts + pending + replay fence + explicit restore")
     print("PASS libsodium history vector + projection + encrypted SQLite paging/search + atomic backup + tombstone")
 }

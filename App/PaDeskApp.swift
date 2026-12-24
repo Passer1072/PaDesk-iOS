@@ -19,6 +19,7 @@ struct PaDeskApp: App {
     @State private var motionState = MotionState()
     @State private var bursts = BurstBus()
 
+    init() { TaskAlerts.install() }
     var body: some Scene {
         let style = Style(palette, layout, particle: particle, surface: surface,
                           motion: motion, tabBar: tabBar,
@@ -74,6 +75,12 @@ private struct Login: View {
     @Environment(\.deskStyle) private var style
     @State private var serverInput = ""
     @State private var username = ""
+    @State private var remember = true
+    @State private var autoLogin = true
+    private var canResume: Bool {
+        !register && remember && password.isEmpty &&
+        access.savedLogin == username.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+    }
     @State private var password = ""
     @State private var device = "iPhone"
     @State private var code = ""
@@ -115,7 +122,7 @@ private struct Login: View {
                     if access.offline {
                         Text("无法恢复登录").font(.title2.bold())
                         if let notice = access.notice { StatusLine(message: notice) }
-                        Button(access.working ? "连接中…" : "重新连接") { Task { await access.restore() } }
+                        Button(access.working ? "连接中…" : "重新连接") { Task { await access.restore(manualAccount:access.savedLogin,autoNext:access.automatic) } }
                             .buttonStyle(PrimaryAction()).disabled(access.working)
                         Button("使用其他账号") { access.signOut() }.frame(maxWidth: .infinity, minHeight: 44)
                             .disabled(access.working)
@@ -143,14 +150,14 @@ private struct Login: View {
                                 .autocorrectionDisabled().focused($focus, equals: .account)
                                 .submitLabel(.next).onSubmit { focus = .password }.frame(minHeight: 54)
                             Divider()
-                            SecureField(register ? "密码 · 至少 12 位" : "密码", text: $password)
+                            SecureField(register ? "密码 · 至少 12 位" : (canResume ? "已记住，可直接登录" : "密码"), text: $password)
                                 .textContentType(register ? .newPassword : .password)
                                 .focused($focus, equals: .password).submitLabel(.next)
                                 .onSubmit { focus = .name }.frame(minHeight: 54)
                             Divider()
                             HStack {
                                 Text("本机").foregroundStyle(style.muted)
-                                TextField("设备名称", text: $device).multilineTextAlignment(.trailing)
+                                TextField("设备名称", text: $device).multilineTextAlignment(.trailing).disabled(canResume)
                                     .autocorrectionDisabled().focused($focus, equals: .name)
                                     .submitLabel(register ? .next : .go)
                                     .onSubmit { if register { focus = .code } else { submit() } }
@@ -164,13 +171,17 @@ private struct Login: View {
                             }
                         }.padding(.horizontal, 16).background(style.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(style.line))
+                        LoginChoices(remember:$remember, automatic:$autoLogin)
+                            .padding(.horizontal,16).padding(.vertical,8)
+                            .background(style.card,in:RoundedRectangle(cornerRadius:16))
+                            .disabled(access.working)
                         if let notice = access.notice { StatusLine(message: notice) }
                         Button(action: submit) {
                             if access.working { ProgressView() }
                             else { Text(register ? "创建账号" : "登录") }
                         }
                         .buttonStyle(PrimaryAction())
-                        .disabled(access.working || username.isEmpty || password.isEmpty || device.isEmpty || (register && code.isEmpty))
+                        .disabled(access.working || username.isEmpty || (!canResume && password.isEmpty) || device.isEmpty || (register && code.isEmpty))
                     }
                 }
                 .frame(maxWidth: 490).padding(.horizontal, 22).padding(.vertical, 12)
@@ -178,6 +189,15 @@ private struct Login: View {
             }
             .background(Color.clear)
             .scrollDismissesKeyboard(.interactively)
+            .onAppear {
+                if let saved = access.savedLogin {
+                    username = saved; device = access.savedLabel ?? "iPhone"
+                    remember = true; autoLogin = access.automatic
+                } else {
+                    let defaults = access.loginDefaults
+                    remember = defaults.remember; autoLogin = defaults.automatic
+                }
+            }
             .sheet(isPresented: $showAppearance) {
                 NavigationStack {
                     AppearanceView()
@@ -203,10 +223,15 @@ private struct Login: View {
         guard !access.working, let server = access.origin else { return }
         focus = nil
         let account = username, label = device
+        let automatic = autoLogin, keep = remember
+        if canResume {
+            Task { await access.restore(manualAccount:account,autoNext:automatic) }
+            return
+        }
         let secret = password, invite = register ? code.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         password = ""
         code = ""
-        Task { await access.submit(server: server, username: account, name: label, password: secret, invite: invite) }
+        Task { await access.submit(server: server, username: account, name: label, password: secret, invite: invite, remember:keep, auto:automatic) }
     }
 }
 

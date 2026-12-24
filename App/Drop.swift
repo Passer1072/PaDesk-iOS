@@ -57,9 +57,6 @@ extension TemporaryImports {
 }
 
 extension DriveItem {
-    var isPhoto: Bool {
-        !attachment.isFolder && (kind == .image || Kind.classify(URL(fileURLWithPath:attachment.name)) == .image)
-    }
     @MainActor func localPhoto(in queue: TransferQueue) -> Bool {
         guard isPhoto, let job = queue.find(id), job.ticket.item == self else { return false }
         // Uploads already have a complete encrypted snapshot, even while waiting for acceptance.

@@ -226,6 +226,7 @@ struct Service: Decodable, Identifiable {
 struct API: Sendable {
     private let transport: any ControlTransport
     private let token: String?
+    var controlOrigin: PaCoreOrigin? { (transport as? PaCoreHTTPS)?.origin }
 
     init(_ transport: any ControlTransport, token: String? = nil) {
         self.transport = transport

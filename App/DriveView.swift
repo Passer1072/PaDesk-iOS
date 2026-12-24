@@ -2,6 +2,7 @@ import SwiftUI
 
 struct DriveView: View {
     let desk: Desk
+    let showsStorage: Bool
     @Environment(\.deskStyle) private var style
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var model: Cloud
@@ -14,9 +15,10 @@ struct DriveView: View {
         guard let page = model.page else { return true }
         return page.quota_bytes == 0 || page.available_bytes == 0
     }
-    init(desk:Desk) {
+    init(desk:Desk, scope: DriveScope = .all, showsStorage: Bool = true) {
         self.desk = desk
-        _model = State(initialValue:Cloud(desk))
+        self.showsStorage = showsStorage
+        _model = State(initialValue:Cloud(desk,scope:scope))
     }
 
     var body: some View {
@@ -49,15 +51,23 @@ struct DriveView: View {
                             Text("未分配容量").foregroundStyle(style.muted)
                         } else if page.available_bytes == 0 {
                             Label("文件空间已满",systemImage:"exclamationmark.circle").foregroundStyle(style.bad)
+                        } else if page.available_bytes < (page.file_quota_bytes ?? page.quota_bytes) / 10 {
+                            Label("文件可用空间不足 10%",systemImage:"exclamationmark.circle").foregroundStyle(style.warning)
                         }
-                        if page.quota_bytes > 0 {
-                            Button("清理聊天附件",systemImage:"trash",role:.destructive) {
-                                Task { await model.preview(.scope(.chat)) }
-                            }.buttonStyle(.bordered).disabled(model.cleaning)
+                        if page.quota_bytes > 0 || page.used_bytes > 0 || page.reserved_bytes > 0 || !model.rows.isEmpty {
+                            Menu {
+                                ForEach([DriveScope.chat,.drive,.uploads,.all],id:\.self) { type in
+                                    let target = CleanupSelection.scope(type)
+                                    Button(target.title,role:.destructive) { Task { await model.preview(target) } }
+                                }
+                            } label: { Label("预览云盘清理",systemImage:"trash") }
+                            .buttonStyle(.bordered).disabled(model.cleaning || model.busy)
                         }
                     }.padding(.vertical,4)
-                    NavigationLink { StorageView(desk:desk,cloud:true) } label: {
-                        Label("存储管理",systemImage:"internaldrive")
+                    if showsStorage {
+                        NavigationLink { StorageView(desk:desk,cloud:true) } label: {
+                            Label("存储管理",systemImage:"internaldrive")
+                        }
                     }
                 }.listRowBackground(style.card)
             }
@@ -79,8 +89,9 @@ struct DriveView: View {
 
             Section {
                 ForEach(rows) { file in row(file) }
-                if rows.isEmpty && !query.isEmpty && !model.busy {
-                    Text("已解密文件中没有匹配项").foregroundStyle(style.muted)
+                if !query.isEmpty && !model.busy {
+                    if model.hasPendingMetadata { ProgressView("正在搜索已加载文件") }
+                    else if rows.isEmpty { Text("已加载文件中没有匹配项").foregroundStyle(style.muted) }
                 }
                 if model.busy { ProgressView().frame(maxWidth:.infinity) }
                 else if model.page?.has_more == true {
@@ -92,7 +103,14 @@ struct DriveView: View {
         }
         .page(style, clear: true)
         .navigationTitle("云盘").navigationBarTitleDisplayMode(.inline)
-        .searchable(text:$query,isPresented:$searching,prompt:"搜索已解密文件")
+        .searchable(text:$query,isPresented:$searching,prompt:"搜索文件名、类型、用户或设备")
+        .task(id:query.isEmpty) {
+            if !query.isEmpty {
+                do { try await Task.sleep(for:.milliseconds(250)) } catch { return }
+            }
+            model.searchLoaded(!query.isEmpty)
+        }
+        .onDisappear { model.searchLoaded(false) }
         .scrollDismissesKeyboard(.immediately)
         .toolbar {
             ToolbarItem(placement:.topBarLeading) {
@@ -192,8 +210,14 @@ struct DriveView: View {
 
     private func matches(_ row:Transfer) -> Bool {
         guard !query.isEmpty else { return true }
-        let name = model.localOrCloud(row)?.attachment.name
-        return name?.localizedCaseInsensitiveContains(query) ?? false
+        let devices = Set([row.from,row.to]).compactMap { device($0) }.flatMap {
+            [desk.target($0), $0.username]
+        }
+        return FileSearch.matches(query,item:model.localOrCloud(row),devices:devices,
+                                  status:row.state == "uploading" ? "未完成" : "已归档")
+    }
+    private func device(_ id:String) -> Device? {
+        id == desk.me.id ? desk.me : desk.peers[id]
     }
     private func row(_ file:Transfer) -> some View {
         let item = model.localOrCloud(file)
@@ -232,6 +256,9 @@ struct DriveView: View {
                     let scope = file.standalone == true ? "云盘" : "聊天附件"
                     Text(verbatim:"\(scope) · \(sizeText(file.size)) · \(moment(file.created_at))")
                         .font(.subheadline).foregroundStyle(style.muted).lineLimit(2)
+                    if let peer = device(file.to) {
+                        Text(verbatim:desk.target(peer)).font(.caption).foregroundStyle(style.muted).lineLimit(1)
+                    }
                 }.frame(maxWidth:.infinity,alignment:.leading)
                 if !selecting {
                     if file.state == "uploading" { Image(systemName:"clock").accessibilityLabel("未完成") }
@@ -261,11 +288,42 @@ struct TransfersView: View {
     let desk: Desk
     @Environment(\.deskStyle) private var style
     @State private var selected: TransferJob?
-    private var active: [TransferJob] { desk.queue.jobs.filter { $0.phase != .done && !$0.backgroundCopy } }
-    private var backups: [TransferJob] { desk.queue.jobs.filter(\.backgroundCopy) }
-    private var complete: [TransferJob] { desk.queue.jobs.filter { $0.phase == .done } }
+    @State private var filter: TransferFilter
+    @State private var query = ""
+    @State private var cloud: Cloud
+
+    init(desk: Desk, filter: TransferFilter = .all) {
+        self.desk = desk
+        _filter = State(initialValue:filter)
+        _cloud = State(initialValue:Cloud(desk))
+    }
+
+    private func matches(_ job: TransferJob) -> Bool {
+        guard filter.includes(job.ticket,removed:job.archiveRemoved,backgroundCopy:job.backgroundCopy),
+              filter != .pending || job.phase != .closed else { return false }
+        return FileSearch.matches(query,item:job.ticket.item,devices:labels(job.ticket.endpoint),status:job.label)
+    }
+
+    private func labels(_ target: String) -> [String] {
+        if target == desk.me.id { return ["我的云盘",desk.me.name] }
+        guard let peer = desk.peers[target] else { return ["归档"] }
+        return [desk.target(peer),peer.username]
+    }
+
     var body: some View {
+        let jobs = desk.queue.jobs.filter(matches)
+        let active = jobs.filter { $0.phase != .done && $0.phase != .closed && !$0.backgroundCopy }
+        let backups = jobs.filter(\.backgroundCopy)
+        let complete = jobs.filter { $0.phase == .done }
+        let closed = jobs.filter { $0.phase == .closed }
+        let drafts = desk.queue.staged.filter {
+            filter == .unfinishedStorage && FileSearch.matches(query,item:$0.item,devices:labels($0.peer))
+        }
         List {
+            Picker("显示",selection:$filter) {
+                ForEach(TransferFilter.allCases,id:\.self) { type in Text(type.rawValue).tag(type) }
+            }.listRowBackground(style.card)
+            if let notice = cloud.notice { Text(verbatim:notice).foregroundStyle(style.muted) }
             if desk.queue.preparing > 0 { ProgressView("正在加密 \(desk.queue.preparing) 项") }
             if !active.isEmpty {
                 Section("进行中") { ForEach(active) { task($0) } }
@@ -280,9 +338,27 @@ struct TransfersView: View {
             if !complete.isEmpty {
                 Section("本机副本") { ForEach(complete) { task($0) } }
             }
-            if desk.queue.jobs.isEmpty { ContentUnavailableView("暂无传输",systemImage:"arrow.up.arrow.down") }
+            if !closed.isEmpty {
+                Section("已结束") { ForEach(closed) { task($0) } }
+            }
+            if !drafts.isEmpty {
+                Section("仅保存在本机，请在原会话中管理待发送附件") {
+                    ForEach(drafts) { draft in
+                        VStack(alignment:.leading) {
+                            Text(verbatim:draft.item.attachment.name).lineLimit(2).truncationMode(.middle)
+                            Text(verbatim:"\(labels(draft.peer).first ?? "") · \(sizeText(draft.item.attachment.size))")
+                                .font(.caption).foregroundStyle(style.muted)
+                        }
+                    }
+                }.listRowBackground(style.card)
+            }
+            if jobs.isEmpty && drafts.isEmpty && desk.queue.preparing == 0 {
+                ContentUnavailableView(query.isEmpty ? "暂无传输" : "没有匹配的传输",systemImage:"arrow.up.arrow.down")
+            }
         }
         .page(style, clear: true).navigationTitle("传输")
+        .searchable(text:$query,prompt:"搜索文件、类型、设备或状态")
+        .archiveConfirmation(desk,cloud:cloud,valid:matches)
         .toolbar { ToolbarItem(placement:.topBarTrailing) {
             Help("传输",desk.queue.transferOffers
                 ? "保持前台。对方离线或直连失败时自动改走加密云端。双方在线时可点「立即发送」提前归档。对方仍需点接收。重启后请手动继续接收和已暂停的任务。"
@@ -293,8 +369,7 @@ struct TransfersView: View {
         }
     }
     private func task(_ job:TransferJob) -> some View {
-        let target = job.ticket.upload ? job.ticket.recipient : job.ticket.sender
-        let label = target == desk.me.id ? "我的云盘" : desk.peers[target].map { desk.display($0) } ?? "归档"
+        let label = labels(job.ticket.endpoint).first ?? "归档"
         return VStack(alignment:.leading,spacing:8) {
             Button { selected = job } label: {
                 VStack(alignment:.leading,spacing:5) {
@@ -306,6 +381,32 @@ struct TransfersView: View {
             }.buttonStyle(.plain)
             if job.phase != .done { TaskControls(queue:desk.queue,job:job) }
         }.listRowBackground(style.card)
+        .swipeActions(edge:.trailing,allowsFullSwipe:false) {
+            if job.canRemoveArchive(sender:desk.me.id) && !cloud.cleaning {
+                Button("删除云端副本",role:.destructive) { Task { await cloud.preview(.IDs([job.id])) } }
+            }
+        }
+    }
+}
+
+@MainActor extension View {
+    func archiveConfirmation(_ desk: Desk, cloud: Cloud, valid: @escaping (TransferJob) -> Bool) -> some View {
+        alert("删除这份云端副本？",
+              isPresented:Binding(get:{ cloud.confirmation != nil },set:{ if !$0 { cloud.confirmation = nil } }),
+              presenting:cloud.confirmation) { plan in
+            Button("取消",role:.cancel) {}
+            Button("永久删除",role:.destructive) {
+                guard case .IDs(let ids) = plan.selection, ids.count == 1, plan.snapshot.count == 1,
+                      let id = ids.first, let job = desk.queue.find(id), job.canRemoveArchive(sender:desk.me.id),
+                      job.ticket.file.size == plan.snapshot.bytes, valid(job) else {
+                    cloud.notice = "传输状态已变化，请重新确认"
+                    return
+                }
+                Task { await cloud.confirm(plan) }
+            }
+        } message: { plan in
+            Text("将永久删除 \(sizeText(plan.snapshot.bytes)) 的云端副本。对方无法再从云端下载，聊天记录和已保存的本机副本仍会保留。")
+        }
     }
 }
 

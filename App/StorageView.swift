@@ -63,9 +63,15 @@ struct StorageView: View {
                 } label: {
                     UsageRow("聊天记录",local.bytes,index:0)
                 }
-                UsageRow("图片、视频与语音",files.media,index:1)
-                UsageRow("其他文件",files.files,index:2)
-                UsageRow("未完成传输",files.pending,index:3)
+                NavigationLink { TransfersView(desk:model.desk,filter:.media) } label: {
+                    UsageRow("图片、视频与语音",files.media,index:1)
+                }
+                NavigationLink { TransfersView(desk:model.desk,filter:.files) } label: {
+                    UsageRow("其他文件",files.files,index:2)
+                }
+                NavigationLink { TransfersView(desk:model.desk,filter:.unfinishedStorage) } label: {
+                    UsageRow("待传输数据",files.pending,index:3)
+                }
                 UsageRow("预览缓存",files.previewBytes,index:4)
                 UsageRow("加密备份",files.backupBytes,index:5)
                 if files.previewBytes > 0 {
@@ -108,9 +114,15 @@ struct StorageView: View {
                 UsageMeter(parts:[info.chat_bytes,info.chat_attachment_bytes,info.standalone_bytes,info.reserved_bytes],
                            capacity:info.quota_bytes)
                 NavigationLink { StoredMessages(model:model) } label: { UsageRow("聊天记录",info.chat_bytes,index:0) }
-                UsageRow("聊天附件",info.chat_attachment_bytes,index:1)
-                UsageRow("独立文件",info.standalone_bytes,index:2)
-                UsageRow("上传预留",info.reserved_bytes,index:3)
+                NavigationLink { DriveView(desk:desk,scope:.chat,showsStorage:false) } label: {
+                    UsageRow("聊天附件",info.chat_attachment_bytes,index:1)
+                }
+                NavigationLink { DriveView(desk:desk,scope:.drive,showsStorage:false) } label: {
+                    UsageRow("独立文件",info.standalone_bytes,index:2)
+                }
+                NavigationLink { DriveView(desk:desk,scope:.uploads,showsStorage:false) } label: {
+                    UsageRow("上传预留",info.reserved_bytes,index:3)
+                }
                 LabeledContent("文件可用",value:sizeText(info.available_bytes))
             }.listRowBackground(style.panel)
             Section("聊天同步") {
@@ -179,6 +191,8 @@ private struct StoredMessages: View {
     @State private var day = Date()
     @State private var kind = ""
     @State private var size = 0
+    @State private var search = ""
+    @State private var loadedFilter: String?
     @State private var selected = Set<String>()
     @State private var loading = false
     @State private var earlier = true
@@ -193,21 +207,41 @@ private struct StoredMessages: View {
         return LocalSelection(peer:peer.isEmpty ? nil : peer,
                               since:byDate ? Int(start.timeIntervalSince1970) : nil,
                               until:byDate ? Int(end.timeIntervalSince1970) : nil,
-                              kind:Kind(rawValue:kind),minBytes:size)
+                              kind:Kind(rawValue:kind),minBytes:size,query:search.trimmingCharacters(in:.whitespacesAndNewlines))
     }
-    private var filterID: String { "\(peer)-\(byDate)-\(day.timeIntervalSince1970)-\(kind)-\(size)" }
+    private var filterID: String { "\(peer)-\(byDate)-\(day.timeIntervalSince1970)-\(kind)-\(size)-\(search)" }
+    private var chosen: LocalSelection {
+        var query = scope
+        if !selected.isEmpty { query.ids = selected }
+        return query
+    }
+    private var canAct: Bool { !loading && !rows.isEmpty && filterID == loadedFilter }
+    private var explicitCloud: Bool { model.cloud && scope.requiresExplicitCloudSelection }
     var body: some View {
+        @Bindable var bind = model
         List {
             Section {
                 DisclosureGroup("筛选") { filters }
+                if explicitCloud {
+                    Text("文字和附件类型仅在本机有副本时可检索。清理时请勾选具体记录。")
+                        .font(.caption).foregroundStyle(style.muted)
+                }
                 if !selected.isEmpty {
                     Button("取消选择 \(selected.count) 项") { selected.removeAll() }
                 }
-                Button(selected.isEmpty ? "清理筛选范围内的记录" : "清理已选 \(selected.count) 项",role:.destructive) {
-                    var query = scope
-                    if !selected.isEmpty { query.ids = selected }
-                    model.preview(query)
-                }.disabled(loading || (rows.isEmpty && !earlier))
+                if !rows.isEmpty && rows.count <= 40 && selected.count != rows.count {
+                    Button("勾选已加载的 \(rows.count) 条") { selected = Set(rows.map(\.id)) }.disabled(!canAct)
+                }
+                if !model.cloud {
+                    Button(selected.isEmpty ? "加密导出筛选范围内的记录" : "加密导出已选 \(selected.count) 项") {
+                        model.export(selection:chosen)
+                    }.disabled(!canAct || model.desk.driveKey == nil)
+                }
+                Button(selected.isEmpty ? (explicitCloud ? "请勾选要清理的记录" : "清理筛选范围内的记录") :
+                        "清理已选 \(selected.count) 项",role:.destructive) {
+                    guard canAct else { return }
+                    model.preview(chosen)
+                }.disabled(!canAct || (selected.isEmpty && explicitCloud))
             }.listRowBackground(style.panel)
             if let text = model.notice { Text(verbatim:text).foregroundStyle(style.warning) }
             Section {
@@ -220,8 +254,17 @@ private struct StoredMessages: View {
         .disabled(model.busy).page(style)
         .navigationTitle(model.cloud ? "云端聊天记录" : "本机聊天记录")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id:filterID) { await load(reset:true) }
+        .searchable(text:$search,prompt:model.cloud ? "搜索本机已有副本的内容" : "搜索正文、引用或附件名")
+        .task(id:filterID) {
+            if !search.isEmpty {
+                do { try await Task.sleep(for:.milliseconds(250)) } catch { return }
+            }
+            await load(reset:true)
+        }
         .storageConfirmation(model) { await load(reset:true) }
+        .sheet(item:$bind.exported) { file in
+            ExportDocument(url:file.url) { model.exported = nil }
+        }
     }
     @ViewBuilder private var filters: some View {
         Picker("账号与设备",selection:$peer) {
@@ -230,19 +273,17 @@ private struct StoredMessages: View {
         }
         Toggle("按日期",isOn:$byDate)
         if byDate { DatePicker("日期",selection:$day,displayedComponents:.date) }
-        if !model.cloud {
-            Picker("类型",selection:$kind) {
-                Text("全部").tag("")
-                ForEach([Kind.text,.image,.video,.voice,.file,.folder],id:\.rawValue) { value in
-                    Text(verbatim:value.title).tag(value.rawValue)
-                }
+        Picker("类型",selection:$kind) {
+            Text("全部").tag("")
+            ForEach([Kind.text,.image,.video,.voice,.file,.folder],id:\.rawValue) { value in
+                Text(verbatim:value.title).tag(value.rawValue)
             }
-            Picker("记录大小",selection:$size) {
-                Text("不限").tag(0)
-                Text("至少 1 KB").tag(1000)
-                Text("至少 10 KB").tag(10_000)
-                Text("至少 100 KB").tag(100_000)
-            }
+        }
+        Picker("记录大小",selection:$size) {
+            Text("不限").tag(0)
+            Text("至少 1 KB").tag(1000)
+            Text("至少 10 KB").tag(10_000)
+            Text("至少 100 KB").tag(100_000)
         }
     }
     private func rowButton(_ row: StoredRow) -> some View {
@@ -255,7 +296,8 @@ private struct StoredMessages: View {
                     Text(verbatim:model.desk.peers[row.peer].map { model.desk.target($0) } ?? String(row.peer.suffix(8)))
                         .font(.subheadline.bold()).lineLimit(2)
                     Text(verbatim:row.summary).lineLimit(2)
-                    Text(verbatim:moment(row.created)).font(.caption).foregroundStyle(style.muted)
+                    Text(verbatim:moment(row.created) + (row.bytes.map { " · \(sizeText($0))" } ?? ""))
+                        .font(.caption).foregroundStyle(style.muted)
                 }
                 Spacer(minLength:2)
                 if row.archived {
@@ -271,8 +313,8 @@ private struct StoredMessages: View {
             version += 1
             rows.removeAll(); selected.removeAll()
             cursor = 0; earlier = true; model.notice = nil
-        } else if loading { return }
-        let mark = version, query = scope, desk = model.desk
+        } else if loading || filterID != loadedFilter { return }
+        let mark = version, query = scope, desk = model.desk, requestFilter = filterID
         loading = true
         defer { if mark == version { loading = false } }
         do {
@@ -281,12 +323,8 @@ private struct StoredMessages: View {
                 let index = try await desk.api.historyIndex(peer:query.peer,before:cursor,cloud:true)
                 guard version == mark, !Task.isCancelled else { return }
                 try index.validate(peer:query.peer,me:desk.me.id,before:cursor)
-                for item in index.messages.reversed() where item.archived && !item.retracted
-                    && item.created_at >= (query.since ?? 0) && item.created_at < (query.until ?? Int.max) {
-                    page.append(StoredRow(id:item.id,peer:try item.packet.peer(desk.me.id),seq:item.seq,
-                                          created:item.created_at,summary:item.transfer_id == nil ? "文字" : "附件消息",
-                                          archived:true))
-                }
+                page = try await desk.vault.chats.storageRows(index,me:desk.me.id,filter:query)
+                guard version == mark, requestFilter == filterID, !Task.isCancelled else { return }
                 cursor = index.messages.first?.seq ?? 0
                 earlier = index.has_more
             } else {
@@ -295,11 +333,12 @@ private struct StoredMessages: View {
                 for item in local.rows.reversed() where !item.message.retracted {
                     page.append(StoredRow(id:item.id,peer:try item.message.peer(desk.me.id),seq:item.message.seq,
                                           created:item.message.created_at,summary:String(item.summary.prefix(120)),
-                                          archived:item.message.archived == true))
+                                          archived:item.message.archived == true,bytes:local.recordBytes[item.id]))
                 }
                 cursor = local.rows.first?.message.seq ?? 0
                 earlier = local.hasMore
             }
+            loadedFilter = requestFilter
             rows.append(contentsOf:page)
         } catch {
             if !Task.isCancelled, version == mark { model.notice = friendly(error); desk.handle(error,visible:false) }

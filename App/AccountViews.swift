@@ -101,6 +101,9 @@ struct DeviceDetails: View {
                         }.listRowBackground(style.panel)
                     }
                     Section {
+                        if !accountOnly && device.id != desk.me.id {
+                            NavigationLink("清理会话内容") { ConversationCleanup(desk:desk,device:device) }
+                        }
                         if own && device.id != desk.me.id {
                             if desk.user.history_sync == 1 {
                                 Button("远程下线") { risk = .logout }
@@ -365,6 +368,10 @@ struct About: View {
             Section {
                 Image("Mark").resizable().frame(width:64,height:64)
                 LabeledContent("PaDesk", value: Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1")
+                if let revision = Bundle.main.object(forInfoDictionaryKey:"PaDeskRevision") as? String,
+                   let build = Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String {
+                    LabeledContent("发布版本", value: revision + " · 构建 " + build)
+                }
                 if let server = access.origin { LabeledContent("PaCore", value:server.address) }
             }
             Section("开源许可") {

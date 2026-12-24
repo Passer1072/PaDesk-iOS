@@ -7,19 +7,24 @@ struct Home: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.deskStyle) private var style
     @State private var tab = Page.conversations
+    @State private var showingDot = false
     @State private var inbox: ImportBatch?
     @State private var inboxCount = 0
     @State private var quota = false
+    @State private var suite = PetiteClient()
+    private var pendingCount: Int {
+        desk.threads.reduce(0) { $0 + max(0,$1.unread) } + max(0,suite.count)
+    }
 
     var body: some View {
         @Bindable var access = access
         @Bindable var desk = desk
         TabView(selection: $tab) {
-            Conversations(desk: desk, inboxCount: inboxCount) { readInbox(open: true) }
-                .safeAreaInset(edge: .bottom) { if style.floatingTab && desk.selectedPeer == nil { Color.clear.frame(height: 76) } }
+            Conversations(desk: desk, showingDot: $showingDot, inboxCount: inboxCount, showInbox:{ readInbox(open: true) }, suite:suite)
+                .safeAreaInset(edge: .bottom) { if style.floatingTab && desk.selectedPeer == nil && !showingDot { Color.clear.frame(height: 76) } }
                 .toolbar(style.floatingTab ? .hidden : .visible, for: .tabBar)
                 .tabItem { Label("会话",systemImage:"bubble.left.and.bubble.right") }
-                .badge(desk.threads.reduce(0) { $0 + max(0,$1.unread) })
+                .badge(pendingCount)
                 .tag(Page.conversations)
             NavigationStack {
                 DriveView(desk: desk)
@@ -47,8 +52,8 @@ struct Home: View {
             if style.floatingTab {
                 FloatingTabBar(
                     selection: $tab,
-                    hidden: desk.selectedPeer != nil,
-                    unread: desk.threads.reduce(0) { $0 + max(0, $1.unread) },
+                    hidden: desk.selectedPeer != nil || showingDot,
+                    unread: pendingCount,
                     activeJobs: desk.queue.jobs.filter(\.attention).count,
                     approvals: desk.approvals.count
                 )
@@ -61,9 +66,22 @@ struct Home: View {
             ViewerScreen(desk: desk, viewer: viewer)
         }
         .messageAlert($desk.alert)
+        .task(id:phase) {
+            guard phase == .active else { return }
+            let notices = TaskAlerts.scope(desk)
+            suite.noticeChanged = { [weak access, weak desk] delta in
+                guard let desk, access?.desk === desk else { return }
+                TaskAlerts.post(delta,scope:notices)
+            }
+            while !Task.isCancelled, access.desk === desk {
+                await suite.refresh(desk.api)
+                try? await Task.sleep(for:.seconds(4))
+            }
+        }
         .onChange(of: desk.queue.quotaFull) { _, full in if full { quota = true } }
         .alert("云盘空间不足", isPresented: $quota) {
             Button("管理云盘") {
+                showingDot = false
                 desk.closeHistory()
                 desk.queue.quotaFull = false
                 tab = .drive
@@ -84,14 +102,18 @@ struct Home: View {
 
 private struct Conversations: View {
     let desk: Desk
+    @Binding var showingDot: Bool
     let inboxCount: Int
     let showInbox: () -> Void
     @Environment(\.deskStyle) private var style
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var query = ""
+    @State private var petite = false
+    let suite: PetiteClient
     @State private var invite = false
     @State private var details: Device?
     @State private var managing: Device?
+    @State private var cleanup: Device?
     @State private var expandedOwner: String?
     private var term: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
     private var large: Bool { textSize >= .xxLarge }
@@ -111,6 +133,29 @@ private struct Conversations: View {
         let threads = Dictionary(desk.threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         NavigationStack {
             List {
+                if let padot = desk.padot {
+                    Button {
+                        padot.suiteContext = petite ? suite.context : ["app":"padesk"]
+                        showingDot = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            DotMark()
+                            VStack(alignment: .leading, spacing: 4) {
+                                titleLine("PaDot", pinned: true, unread: suite.count)
+                                Text(verbatim: padot.profile?.caption ?? "个人助手")
+                                    .lineLimit(1).font(.subheadline).foregroundStyle(style.muted)
+                            }
+                        }.frame(maxWidth:.infinity, minHeight:54, alignment:.leading).contentShape(Rectangle())
+                    }.buttonStyle(.plain).listRowBackground(style.cardHi).accessibilityIdentifier("padot")
+                }
+                if let pending = suite.inbox?.items.filter({ !$0.decision_id.isEmpty }), !pending.isEmpty {
+                    Section("PaDot · 等你决定") {
+                        ForEach(pending) { item in PetiteDecisionRow(item:item,client:suite,api:desk.api) }
+                    }
+                }
+                if petite {
+                    PetiteSections(desk: desk, model: suite, search: query)
+                } else {
                 if let status = desk.status {
                     StatusLine(message: status) { Task { await desk.refresh() } }.listRowBackground(style.card)
                 }
@@ -126,7 +171,8 @@ private struct Conversations: View {
                         Button("添加好友") { invite = true }.buttonStyle(.bordered)
                     }.listRowBackground(Color.clear)
                 }
-                if desk.ready && !term.isEmpty && devices.isEmpty && !all.isEmpty {
+                if desk.ready && !term.isEmpty && devices.isEmpty && !all.isEmpty &&
+                   (desk.padot == nil || !"PaDot".localizedCaseInsensitiveContains(term)) {
                     ContentUnavailableView.search(text:term).listRowBackground(Color.clear)
                 }
                 if !own.isEmpty {
@@ -154,12 +200,28 @@ private struct Conversations: View {
                         }
                     }
                 }
+                }
             }
             .listStyle(.insetGrouped).page(style, clear: true)
-            .navigationTitle("PaDesk")
-            .searchable(text: $query, prompt:"设备、好友或备注")
-            .refreshable { await desk.refresh() }
+            .navigationTitle(petite ? "Petite" : "PaDesk")
+            .searchable(text: $query, prompt:petite ? "筛选电脑或项目" : "设备、好友或备注")
+            .refreshable {
+                await desk.refresh()
+                await suite.refresh(desk.api)
+            }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Button("PaDesk",systemImage:"bubble.left.and.bubble.right") { petite = false; query = "" }
+                        Button("Petite",systemImage:"chevron.left.forwardslash.chevron.right") { petite = true; query = "" }
+                    } label: {
+                        HStack(spacing:4) {
+                            Image(systemName:petite ? "chevron.left.forwardslash.chevron.right" : "square.grid.2x2")
+                            Text(petite ? "Petite" : "PaDesk")
+                            Image(systemName:"chevron.down").font(.caption2)
+                        }
+                    }.accessibilityLabel("切换应用")
+                }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button { invite = true } label: { Image(systemName:"person.badge.plus").iconButton("添加好友") }
                     Help("会话","点好友进入上次使用的设备，点箭头可先展开设备。搜索时直接显示匹配项。消息只发给选中的设备。点好友旁的更多按钮可改备注或删除好友。")
@@ -171,9 +233,20 @@ private struct Conversations: View {
                     Chat(desk: desk, model: history).id(history.peer.id)
                 }
             }
+            .navigationDestination(isPresented: $showingDot) {
+                if let padot = desk.padot { PaDotRoom(model: padot,suite:suite) }
+            }
             .sheet(isPresented: $invite) { Invitations(desk: desk) }
             .sheet(item: $details) { DeviceDetails(desk: desk, device: $0) }
             .sheet(item: $managing) { DeviceDetails(desk: desk, device: $0, managingFriend: true) }
+            .sheet(item: $cleanup) { device in
+                NavigationStack {
+                    ConversationCleanup(desk:desk, device:device)
+                        .toolbar {
+                            ToolbarItem(placement:.cancellationAction) { Button("关闭") { cleanup = nil } }
+                        }
+                }
+            }
             .onChange(of: desk.selectedPeer) { _, id in
                 guard let id, let device = desk.peers[id] else { return }
                 expandedOwner = device.user_id == desk.user.id ? nil : device.user_id
@@ -308,18 +381,21 @@ private struct Conversations: View {
             .accessibilityLabel(Text(verbatim:"\(desk.ownerLabel(device))，\(name)，\(device.platform)"))
             .accessibilityValue(Text(verbatim:flags))
             .accessibilityHint(Text(preferred ? "点好友时默认打开此会话" : "打开此会话"))
-            Menu {
-                Button(thread?.pinned == true ? "取消置顶" : "置顶",systemImage:"pin") {
-                    desk.perform {
-                        try await desk.api.pin(id, pinned: thread?.pinned != true)
-                        try await desk.refreshThreads()
-                    }
-                }
-                Button("设备详情", systemImage:"info.circle") { details = device }
-                if nested { Button("管理好友", systemImage:"person") { managing = device } }
-            } label: { Image(systemName:"ellipsis").iconButton("\(name)的会话操作") }
+            .contextMenu { actions(device, thread:thread) }
+            Menu { actions(device, thread:thread) } label: { Image(systemName:"ellipsis").iconButton("\(name)的会话操作") }
             .buttonStyle(.borderless)
         }.listRowBackground(style.card)
+    }
+    @ViewBuilder private func actions(_ device: Device, thread: Conversation?) -> some View {
+        Button(thread?.pinned == true ? "取消置顶" : "置顶",systemImage:"pin") {
+            desk.perform {
+                try await desk.api.pin(device.id, pinned: thread?.pinned != true)
+                try await desk.refreshThreads()
+            }
+        }
+        Button("设备详情", systemImage:"info.circle") { details = device }
+        if device.user_id != desk.user.id { Button("管理好友", systemImage:"person") { managing = device } }
+        Button(role:.destructive) { cleanup = device } label: { Label("清理会话内容",systemImage:"trash") }
     }
 }
 
@@ -348,6 +424,11 @@ struct AccountView: View {
             Section("我的设备") { ForEach(devices) { deviceRow($0) } }
             Section {
                 Button { invite = true } label: { Label("邀请与好友",systemImage:"person.badge.plus") }
+                if desk.user.role == "owner" {
+                    NavigationLink { MemberQuotaView(desk: desk) } label: {
+                        Label("成员容量",systemImage:"person.2.badge.gearshape")
+                    }
+                }
                 NavigationLink { StorageView(desk: desk) } label: { Label("存储管理",systemImage:"internaldrive") }
                 NavigationLink { DiagnosticsView(desk:desk) } label: {
                     Label(desk.diagnostics.destination == nil ? "远程联调" : "远程联调 · 回传中", systemImage:"waveform.path.ecg")
@@ -355,6 +436,10 @@ struct AccountView: View {
                 if desk.user.history_sync == 1 {
                     NavigationLink { SecurityView(desk: desk) } label: { Label("账号安全",systemImage:"lock.shield") }
                 }
+                NavigationLink {
+                    Form { PetiteNotificationSettings() }.navigationTitle("任务提醒").page(style,clear:true)
+                } label: { Label("任务提醒",systemImage:"bell") }
+                NavigationLink { DeviceLoginSettings() } label: { Label("本机登录",systemImage:"key") }
                 NavigationLink { AppearanceView() } label: { Label("外观工坊",systemImage:"paintpalette") }
                 NavigationLink { ServicesView(desk:desk) } label: { Label("家庭服务",systemImage:"house") }
                 NavigationLink { About() } label: { Label("关于 PaDesk",systemImage:"info.circle") }

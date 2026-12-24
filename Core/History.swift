@@ -18,6 +18,19 @@ struct ChatRow: Codable, Equatable, Identifiable {
             || (body?.text.localizedCaseInsensitiveContains(query) ?? false)
             || (body?.quote?.localizedCaseInsensitiveContains(query) ?? false)
     }
+    // Only offer a user-confirmed browser action for one explicit web URL.
+    // Chat text, deep links and local file paths never become actions.
+    var browserLink: URL? {
+        guard !message.retracted, let body, body.kind == .text else { return nil }
+        let text = body.text.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard text.utf8.count <= 8192,
+              text.rangeOfCharacter(from:.whitespacesAndNewlines) == nil,
+              text.rangeOfCharacter(from:.controlCharacters) == nil, !text.contains("\\"),
+              let parts = URLComponents(string:text),
+              parts.scheme?.lowercased() == "https" || parts.scheme?.lowercased() == "http",
+              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil else { return nil }
+        return parts.url
+    }
 }
 
 struct LocalText: Codable, Identifiable {
@@ -48,6 +61,7 @@ final class History {
     @ObservationIgnored var onError: ((Error) -> Void)?
     private(set) var loading = false
     private(set) var loaded = false
+    private(set) var locallyCleared = false
     private(set) var hasEarlier = false
     private(set) var rows: [ChatRow] = []
     var notice: String?
@@ -79,6 +93,8 @@ final class History {
             let before = older ? (oldest ?? 0) : 0
             let initial = !loaded
             let generation = await vault.chats.generation
+            let boundary = try await vault.chats.clearedThrough(peer.id)
+            locallyCleared = boundary > 0
             let local = try await vault.chats.page(peer: peer.id, before: before)
             if !local.rows.isEmpty {
                 try display(local.rows)
@@ -91,7 +107,7 @@ final class History {
             if sync?.enabled == true {
                 let index = try await api.historyIndex(peer: peer.id, before: before)
                 try index.validate(peer: peer.id, me: me.id, before: before)
-                let items = index.messages.filter { !hidden.contains($0.id) }
+                let items = index.messages.filter { $0.seq > boundary && !hidden.contains($0.id) }
                 let cached = try await vault.chats.reconcile(items, expected: generation)
                 try display(cached)
                 let known = Set(cached.map(\.id))
@@ -109,7 +125,7 @@ final class History {
                     if !page.has_more { break }
                 }
                 if initial || older || oldest == nil {
-                    hasEarlier = index.has_more || local.hasMore
+                    hasEarlier = (index.has_more && (index.messages.first?.seq ?? 0) > boundary) || local.hasMore
                     oldest = index.has_more ? index.messages.first?.seq : local.rows.first?.message.seq ?? index.messages.first?.seq
                 }
                 loaded = true
@@ -126,7 +142,7 @@ final class History {
             else { throw PaError.mismatch }
             try await insert(page.messages, expected: generation)
             if older || initial {
-                hasEarlier = page.has_more
+                hasEarlier = page.has_more && (page.messages.first?.seq ?? 0) > boundary
                 if let first = page.messages.first { oldest = first.seq }
             }
             loaded = true
@@ -177,6 +193,18 @@ final class History {
         } catch { if !Task.isCancelled { onError?(error) } }
     }
 
+    func restoreCloudHistory() async {
+        guard !loading && locallyCleared else { return }
+        loading = true
+        do {
+            try await vault.chats.allowCloudRestore(peer.id)
+            locallyCleared = false
+            loaded = false
+            loading = false
+            await load()
+        } catch { loading = false; notice = friendly(error) }
+    }
+
     func searchLocal() async {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return }
@@ -200,10 +228,12 @@ final class History {
     func insert(_ page: [Message], expected: Int? = nil) async throws {
         guard !page.isEmpty else { return }
         let peer = self.peer, me = self.me, identity = self.identity
+        let boundary = try await vault.chats.clearedThrough(peer.id)
         let context = sync?.context ?? ChatContext(me: me, identity: identity, roster: [me.id:me, peer.id:peer], drive: nil)
         let additions = try await offload {
-            try page.map { message -> ChatRow in
+            try page.compactMap { message -> ChatRow? in
                 guard try message.peer(me.id) == peer.id, message.seq > 0 else { throw PaError.mismatch }
+                guard message.seq > boundary else { return nil }
                 let body = message.retracted ? nil : try? context.read(message, peer: peer)
                 return ChatRow(message: message.metadata(), body: body)
             }

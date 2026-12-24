@@ -164,8 +164,15 @@ struct ViewerScreen: View {
                         id:\.self) { code in
                     Button(code) { viewer.keys([code]) }
                 }
-                Button("Ctrl + C") { viewer.keys(["ControlLeft","KeyC"]) }
-                Button("Ctrl + V") { viewer.keys(["ControlLeft","KeyV"]) }
+                ForEach(["A","C","V","X","Z","Y","F","S"],id:\.self) { key in
+                    Button("Ctrl + " + key) { viewer.keys(["ControlLeft","Key" + key]) }
+                }
+                Button("Alt + Tab") { viewer.keys(["AltLeft","Tab"]) }
+                Menu("功能键") {
+                    ForEach(1...12,id:\.self) { number in
+                        Button("F" + String(number)) { viewer.keys(["F" + String(number)]) }
+                    }
+                }
             } label: { Image(systemName:"command").iconButton("常用按键") }
             TextField("输入远程文本",text:$text).focused($typing).textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled().textInputAutocapitalization(.never).submitLabel(.send)
@@ -213,21 +220,26 @@ private struct Quality: View {
                 }
                 if !viewer.viaHome && !viewer.viaTURN {
                     Section(viewer.video == nil ? "JPEG" : "H.264") {
-                        if viewer.video != nil {
-                            HStack {
-                                Button("1080p 60") { viewer.profileWidth = 1920; viewer.profileFPS = 60; viewer.quality = 68 }
-                                Spacer()
-                                Button("2K 60") { viewer.profileWidth = 2560; viewer.profileFPS = 60; viewer.quality = 72 }
-                            }.buttonStyle(.bordered)
-                        }
-                        Picker("画面宽度",selection:$viewer.profileWidth) {
-                            ForEach(viewer.video == nil ? [640,960,1280,1600,1920] : [640,960,1280,1600,1920,2560],id:\.self) {
-                                Text("\($0) px").tag($0)
+                        Toggle("自动调整画质",isOn:Binding(get:{ viewer.automaticQuality }, set:{ viewer.setAdaptive($0) }))
+                        if viewer.automaticQuality {
+                            LabeledContent("当前上限", value:"\(viewer.profileWidth) px · \(viewer.profileFPS) fps")
+                            Text("根据网络往返时间、抖动、接收缓冲与丢帧自动调整，作用于本次直连。").font(.footnote)
+                        } else {
+                            Menu("选择预设") {
+                                ForEach(ViewerPreset.allCases.filter { viewer.video != nil || $0 != .high }) { preset in
+                                    let option = preset.settings(video:viewer.video != nil)
+                                    Button("\(preset.rawValue) · \(option.width) px · \(option.fps) fps") { viewer.applyPreset(preset) }
+                                }
                             }
+                            Picker("画面宽度",selection:$viewer.profileWidth) {
+                                ForEach(viewer.video == nil ? [640,800,960,1280,1600,1920] : [640,960,1280,1600,1920,2560],id:\.self) {
+                                    Text("\($0) px").tag($0)
+                                }
+                            }
+                            Stepper("帧率上限 \(viewer.profileFPS)",value:$viewer.profileFPS,
+                                    in:(viewer.video == nil ? 3 : 5)...(viewer.video == nil ? 24 : 60))
+                            Stepper("画质 \(viewer.quality)",value:$viewer.quality,in:35...85)
                         }
-                        Stepper("帧率上限 \(viewer.profileFPS)",value:$viewer.profileFPS,
-                                in:(viewer.video == nil ? 3 : 5)...(viewer.video == nil ? 24 : 60))
-                        Stepper("画质 \(viewer.quality)",value:$viewer.quality,in:35...85)
                         if viewer.video != nil {
                             Button("本次会话切换至 JPEG") { viewer.fallback(notify:true) }
                         }

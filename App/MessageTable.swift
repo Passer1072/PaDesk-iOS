@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 enum RowAction {
-    case open, activate, quote, forward, copy, retract, remove, jump
+    case open, activate, quote, forward, copy, retract, remove, jump, browser, removeArchive
 }
 
 /// A native table keeps the first visible message's *pixel* offset when an older page is
@@ -13,6 +13,7 @@ struct MessageTable: UIViewRepresentable {
     let rows: [ChatRow]
     let style: Style
     let jumpID: String?
+    @Binding var showLatest: Bool
     let act: (RowAction,ChatRow) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -67,6 +68,8 @@ struct MessageTable: UIViewRepresentable {
                 return intersection.height >= min(36,rect.height * 0.5) ? values[path.row].id : nil
             }
             parent.model.setVisible(Set(ids))
+            let away = table.contentSize.height - table.bounds.maxY > max(table.bounds.height * 0.6,120)
+            if parent.showLatest != away { parent.showLatest = away }
         }
         func scrollViewDidScroll(_ scrollView:UIScrollView) {
             guard let table = scrollView as? UITableView, !applying else { return }
@@ -114,7 +117,8 @@ struct MessageTable: UIViewRepresentable {
                 } else { table.reloadData() }
                 table.layoutIfNeeded()
                 if let jump, let index = values.firstIndex(where: { $0.id == jump }) {
-                    table.scrollToRow(at:IndexPath(row:index,section:0),at:.middle,animated:false)
+                    table.scrollToRow(at:IndexPath(row:index,section:0),at:index == values.count-1 ? .bottom : .middle,
+                                      animated:false)
                 } else if !values.isEmpty && (initial || searchChanged || (!prepended && nearEnd)) {
                     table.scrollToRow(at:IndexPath(row:values.count-1,section:0),at:.bottom,animated:false)
                 } else if let anchor, let index = values.firstIndex(where: { $0.id == anchor.id }) {
@@ -125,7 +129,9 @@ struct MessageTable: UIViewRepresentable {
             applying = false
             DispatchQueue.main.async { [weak table,weak self] in
                 guard let table,let self else { return }
-                if initial, !self.values.isEmpty, !table.isDragging {
+                // Switching from a file grid to its original message creates
+                // a fresh table. A deferred scroll-to-bottom must not undo it.
+                if initial, jump == nil, self.lastJump == nil, !self.values.isEmpty, !table.isDragging {
                     table.scrollToRow(at:IndexPath(row:self.values.count - 1,section:0),at:.bottom,animated:false)
                 }
                 self.visible(table)
@@ -236,9 +242,16 @@ private struct Bubble: View {
     @ViewBuilder private var actions: some View {
         if let body = row.body {
             Button("复制",systemImage:"doc.on.doc") { act(.copy,row) }
+            if row.browserLink != nil {
+                Button("用浏览器打开链接",systemImage:"safari") { act(.browser,row) }
+            }
             Button("引用",systemImage:"arrowshape.turn.up.left") { act(.quote,row) }
             Button("转发",systemImage:"arrowshape.turn.up.right") { act(.forward,row) }
             if body.attachment != nil { Button("查看附件",systemImage:"doc") { act(.open,row) } }
+            if mine, let file = body.attachment, let job = desk.queue.find(file.id), job.ticket.file == file,
+               job.canRemoveArchive(sender:desk.me.id) {
+                Button("删除云端副本",systemImage:"icloud.slash",role:.destructive) { act(.removeArchive,row) }
+            }
         }
         if mine { Button("撤回",systemImage:"arrow.uturn.backward",role:.destructive) { act(.retract,row) } }
         Button("本机删除",systemImage:"trash",role:.destructive) { act(.remove,row) }
