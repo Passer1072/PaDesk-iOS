@@ -1,6 +1,11 @@
 import Foundation
 import Observation
 
+struct PetiteEcho: Identifiable, Equatable {
+    let id: String
+    let text: String
+}
+
 @MainActor @Observable final class PetiteClient {
     typealias Workspace = PetiteWorkspace
     var state: Workspace?
@@ -13,6 +18,7 @@ import Observation
     var session = ""
     var drafts: [String:String] = [:]
     var turnDrafts: [String:PetiteDraft] = [:]
+    var echoes: [String:[PetiteEcho]] = [:]
     var selectedThread: Workspace.Thread? { current?.sessions.first { $0.id == session } }
     var turn: PetiteDraft {
         get { turnDrafts[key] ?? PetiteDraft() }
@@ -223,6 +229,9 @@ import Observation
         guard draft.empty || (pc?.petite_v2 == true && !apiMode) else { issue = "请选择支持附件和引用的原机 CLI。"; return }
         guard body.utf8.count <= 32000 else { issue = "请将本轮输入缩短至 32 KB 以内。"; return }
         requesting = true; issue = nil
+        let echo = PetiteEcho(id:Wire.id(),text:body)
+        echoes[draftKey,default:[]].append(echo)
+        drafts[draftKey] = ""
         defer { requesting = false }
         let mode = apiMode && pc?.api_inference_v1 == true ? "api" : "cli"
         do {
@@ -235,11 +244,15 @@ import Observation
                                      execution_mode:mode,text:body,extras:draft.empty ? nil : draft)
             let accepted: Accepted = try await api.post("/suite/tasks",request)
             retries[draftKey] = nil
-            if drafts[draftKey]?.trimmingCharacters(in:.whitespacesAndNewlines) == raw { drafts[draftKey] = nil }
+            echoes[draftKey]?.removeAll { $0.id == echo.id }
             if turnDrafts[draftKey] == draft { turnDrafts[draftKey] = nil }
             if draftKey == key { apiMode = false; openJob = accepted.task_id }
             await refresh(api)
-        } catch { issue = error.localizedDescription }
+        } catch {
+            echoes[draftKey]?.removeAll { $0.id == echo.id }
+            if (drafts[draftKey] ?? "").isEmpty { drafts[draftKey] = raw }
+            issue = error.localizedDescription
+        }
     }
     func act(_ job: Workspace.Job, _ api: API, answer: String? = nil, answers: [String:String]? = nil) async {
         guard !requesting else { return }

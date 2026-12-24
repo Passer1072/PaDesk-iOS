@@ -236,13 +236,32 @@ private struct Quality: View {
                                     Text("\($0) px").tag($0)
                                 }
                             }
+                            Picker("调节方式",selection:$viewer.streamMode) {
+                                Text("画质优先").tag("quality")
+                                Text("帧率优先").tag("fps")
+                                Text("智能平衡").tag("balance")
+                                Text("手动").tag("manual")
+                            }
                             Stepper("帧率上限 \(viewer.profileFPS)",value:$viewer.profileFPS,
-                                    in:(viewer.video == nil ? 3 : 5)...(viewer.video == nil ? 24 : 60))
+                                    in:(viewer.video == nil ? 3 : 5)...(viewer.video == nil ? 24 : 120))
                             Stepper("画质 \(viewer.quality)",value:$viewer.quality,in:35...85)
+                            if viewer.streamMode == "manual" {
+                                Picker("码率上限",selection:$viewer.streamBitrate) {
+                                    Text("省流").tag(2_000_000)
+                                    Text("高清").tag(8_000_000)
+                                    Text("超清").tag(14_000_000)
+                                    Text("原画").tag(30_000_000)
+                                }
+                            }
                         }
                         if viewer.video != nil {
                             Button("本次会话切换至 JPEG") { viewer.fallback(notify:true) }
                         }
+                    }
+                }
+                if viewer.audioActive {
+                    Section("声音") {
+                        Toggle("静音",isOn:Binding(get:{ viewer.audioMuted }, set:{ viewer.setAudioMuted($0) }))
                     }
                 }
                 Section("操作帮助") {

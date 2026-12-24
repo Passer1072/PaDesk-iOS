@@ -168,7 +168,7 @@ private struct DotConfigurationForm: View {
                     Text("Responses").tag("responses")
                     Text("Chat Completions").tag("chat")
                 }.disabled(draft.provider != "openai")
-                DotModelLink(api:model.api,provider:draft.provider,label:"账号默认模型",fallback:"",catalog:$catalog,value:$draft.model)
+                DotModelLink(api:model.api,provider:draft.provider,label:"新会话默认模型",fallback:"",catalog:$catalog,value:$draft.model)
                 DotEffortPicker(effort:$draft.effort)
             }.listRowBackground(style.card)
             if let route = Binding($draft.routing) {

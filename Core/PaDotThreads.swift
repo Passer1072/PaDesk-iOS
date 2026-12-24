@@ -4,6 +4,10 @@ struct DotThread: Decodable, Identifiable, Equatable {
     let id, title: String
     let archived: Bool
     let updated_at, revision: Int
+    var model: String? = nil
+    var effort: String? = nil
+    var child_model: String? = nil
+    var child_effort: String? = nil
     static let main = DotThread(id:"default",title:"默认会话",archived:false,updated_at:0,revision:1)
     static func clean(_ value: String) throws -> String {
         let text = value.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -42,6 +46,18 @@ extension API {
         try updated.validate()
         guard updated.id == row.id, updated.revision >= row.revision,
               archived == nil || archived == updated.archived else { throw PaError.mismatch }
+        return updated
+    }
+    func dotConfigureThread(_ row: DotThread, model: String, effort: String, childModel: String, childEffort: String) async throws -> DotThread {
+        struct Change: Encodable {
+            let revision: Int
+            let model, effort, child_model, child_effort: String
+        }
+        try row.validate()
+        let change = Change(revision:row.revision,model:model,effort:effort,child_model:childModel,child_effort:childModel.isEmpty ? "" : childEffort)
+        let updated: DotThread = try await call("PATCH","/padot/threads/" + row.id,JSONEncoder().encode(change))
+        try updated.validate()
+        guard updated.id == row.id, updated.revision >= row.revision else { throw PaError.mismatch }
         return updated
     }
 }

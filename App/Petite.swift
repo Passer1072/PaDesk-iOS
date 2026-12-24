@@ -333,6 +333,10 @@ private struct PetiteSettings: View {
                         }
                     }
                 }
+                Section("新会话默认") {
+                    Text("这里只决定新会话。已有对话在会话里单独保存模型和思考。")
+                        .font(.footnote)
+                }
                 Section("订阅 CLI") {
                     Picker("执行器",selection:$provider) {
                         Text("Codex").tag("codex")

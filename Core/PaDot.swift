@@ -654,6 +654,10 @@ final class DotSession {
         let updated = try await api.dotSave(value)
         adopt(updated)
     }
+    func saveThread(model: String, effort: String, childModel: String, childEffort: String) async throws {
+        let updated = try await api.dotConfigureThread(currentThread,model:model,effort:effort,childModel:childModel,childEffort:childEffort)
+        threads = threads.map { $0.id == updated.id && $0.revision <= updated.revision ? updated : $0 }
+    }
     func reloadProjects() async throws {
         guard active else { throw CancellationError() }
         let values = try await api.dotProjects()

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import ImageIO
 import Observation
@@ -116,6 +117,10 @@ final class Viewer: Identifiable {
     var profileFPS = 12
     var quality = 62
     var automaticQuality = false
+    var audioMuted = false
+    var streamMode = "balance"
+    var streamBitrate = 8_000_000
+    private(set) var audioActive = false
     @ObservationIgnored private var adaptation = ViewerAdaptation()
 
     func applyPreset(_ preset: ViewerPreset) {
@@ -339,7 +344,7 @@ final class Viewer: Identifiable {
                 negotiation = Task { [weak self] in
                     guard let self else { return }
                     do {
-                        let link = try RTCLine(remote:true,h264:handshake.video,trace:{ [weak self] in self?.trace($0) })
+                        let link = try RTCLine(remote:true,h264:handshake.video,audio:handshake.audio,trace:{ [weak self] in self?.trace($0) })
                         line = link
                         let sdp = try await link.offer(trickle:handshake.trickle)
                         try Task.checkCancellation()
@@ -684,6 +689,12 @@ final class Viewer: Identifiable {
         preparedLease?.cancel()
         preparedLease = nil
         stage = .active
+        audioActive = handshake.audio && !viaHome && !viaTURN
+        if audioActive {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            line?.setAudioEnabled(!audioMuted)
+        }
         trace("remote_active")
         openedAt = monotonicMS()
         sampleStart = openedAt
@@ -1040,8 +1051,14 @@ final class Viewer: Identifiable {
     func profile() {
         guard !viaHome, !viaTURN else { return }
         command(["t":"quality","width":min(video == nil ? 1920 : 2560,max(640,profileWidth)),
-                 "fps":min(video == nil ? 24 : 60,max(3,profileFPS)),
-                 "quality":min(85,max(35,quality))])
+                 "fps":min(video == nil ? 24 : 120,max(3,profileFPS)),
+                 "quality":min(85,max(35,quality)),
+                 "mode":streamMode,
+                 "bitrate":streamBitrate])
+    }
+    func setAudioMuted(_ muted: Bool) {
+        audioMuted = muted
+        line?.setAudioEnabled(!muted && audioActive)
     }
     func pointer(_ action: String, at point: CGPoint, button: Int = 1, steps: Int = 0) {
         guard focused, granted, stage == .active, point.x.isFinite, point.y.isFinite,
@@ -1073,6 +1090,11 @@ final class Viewer: Identifiable {
         if preparedLease != nil && !leaseReady && !traced.contains("remote_turn_prepare_fail") {
             trace("remote_turn_pending")
         }
+        if audioActive {
+            line?.setAudioEnabled(false)
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        audioActive = false
         stage = .ended
         if gatheringRelay { trace("remote_turn_gather_cut") }
         trace("remote_end")

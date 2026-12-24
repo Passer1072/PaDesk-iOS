@@ -163,7 +163,7 @@ struct PetiteCommand: Encodable {
         "sessions.search","sessions.context","models.list","notes.list","instructions.list",
         "plugins.list","workbench.summary"]
     static let writes: Set<String> = ["sessions.rename","sessions.pin","sessions.archive","sessions.compact",
-                                       "sessions.fork","sessions.steer","notes.save"]
+                                       "sessions.fork","sessions.steer","sessions.configure","notes.save"]
 
     static func check(_ method: String, params: PetiteFields) throws {
         func require(_ key: String,_ limit: Int) throws {
@@ -183,6 +183,10 @@ struct PetiteCommand: Encodable {
             guard case .bool = params["pinned"] else { throw PaError.invalid("缺少置顶状态。") }
         case "sessions.archive":
             guard params.yes("archived") else { throw PaError.invalid("请在原机恢复归档会话。") }
+        case "sessions.configure":
+            let model = params.string("model"), effort = params.string("effort")
+            guard model.utf8.count <= 255, effort.utf8.count <= 63, !model.contains("\0"), !effort.contains("\0"),
+                  effort.isEmpty || !model.isEmpty else { throw PaError.invalid("请选择模型后再设置思考强度。") }
         case "models.list": try require("provider",128)
         case "notes.save":
             try require("title",512)

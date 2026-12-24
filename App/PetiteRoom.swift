@@ -283,6 +283,13 @@ struct PetiteRoom: View {
                             model.apiMode = false; model.turn.quote = PetiteQuote(row.message); focused = true
                         }.id(row.id)
                     }
+                    ForEach(model.echoes[model.key] ?? []) { echo in
+                        Text(verbatim:echo.text)
+                            .padding(12)
+                            .background(style.outgoing,in:RoundedRectangle(cornerRadius:style.radius))
+                            .frame(maxWidth:.infinity,alignment:.trailing)
+                            .id(echo.id)
+                    }
                     Color.clear.frame(height:1).id("bottom")
                         .onAppear {
                             atEnd = true

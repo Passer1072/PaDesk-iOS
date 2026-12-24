@@ -5,6 +5,8 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT BOOL PaSupportsH264(RTCPeerConnectionFactory *factory);
 FOUNDATION_EXPORT RTCRtpTransceiver * _Nullable PaAddVideoReceiver(RTCPeerConnectionFactory *factory,
                                                                    RTCPeerConnection *connection);
+FOUNDATION_EXPORT RTCRtpTransceiver * _Nullable PaAddAudioReceiver(RTCPeerConnection *connection);
+FOUNDATION_EXPORT void PaSetRemoteAudioEnabled(RTCPeerConnection *connection, BOOL enabled);
 FOUNDATION_EXPORT void PaAttachRenderer(RTCVideoTrack *track, id<RTCVideoRenderer> renderer);
 FOUNDATION_EXPORT void PaDetachRenderer(RTCVideoTrack *track, id<RTCVideoRenderer> renderer);
 typedef void (^PaStatsHandler)(NSInteger drops, NSInteger bufferMS, NSInteger emitted,

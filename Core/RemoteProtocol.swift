@@ -75,7 +75,7 @@ struct RemoteSignal: Codable, Equatable {
     var control: Bool?
     var formats: [String]?
     var format, sdp: String?
-    var trickle: Bool?
+    var trickle, audio: Bool?
     var candidates: [ICE]?
     var complete: Bool?
     var home: Bool?
@@ -94,6 +94,7 @@ struct RemoteHandshake {
     private(set) var state: State = .requesting
     private(set) var granted = false
     private(set) var video = false
+    private(set) var audio = false
     private(set) var trickle = false
     private(set) var homeGrant: String?
     private(set) var turnGrant: String?
@@ -115,7 +116,7 @@ struct RemoteHandshake {
     func request(diagnosticSeconds: Int = 0) throws -> RemoteSignal {
         guard state == .requesting else { throw PaError.mismatch }
         return RemoteSignal(id: Wire.id(), from: me.id, to: peer.id, sid: sid, t: "request",
-                            control: wantControl, formats: allowVideo ? ["h264-rtp-v1","jpeg-v1"] : ["jpeg-v1"],
+                            control: wantControl, formats: (allowVideo ? ["h264-rtp-v1","jpeg-v1"] : ["jpeg-v1"]) + ["opus-rtp-v1"],
                             trickle: true, home: true, turn: true,
                             diagnosticSeconds: (1...900).contains(diagnosticSeconds) ? diagnosticSeconds : nil)
     }
@@ -140,6 +141,7 @@ struct RemoteHandshake {
         state = .viaHome
         homeGrant = nil
         video = false
+        audio = false
         trickle = false
         return (signal,route)
     }
@@ -187,6 +189,7 @@ struct RemoteHandshake {
                   !control || wantControl else { throw PaError.invalid("远控授权不匹配或已过期") }
             granted = control
             video = sig.format == "h264-rtp-v1"
+            audio = sig.audio == true
             trickle = sig.trickle == true
             homeGrant = sig.home == true ? sig.id : nil
             turnGrant = sig.turn == true ? homeGrant : nil

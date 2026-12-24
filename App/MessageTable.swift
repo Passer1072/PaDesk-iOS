@@ -178,8 +178,9 @@ private struct Bubble: View {
                                     if photo {
                                         Thumbnail(desk:desk,item:file.item,height:verticalSize == .compact ? 122 : 180,
                                                   hideOnFailure:true)
+                                    } else {
+                                        FileCard(desk:desk,item:file.item,thumbnailCaption:false,offer:offer)
                                     }
-                                    FileCard(desk:desk,item:file.item,thumbnailCaption:photo,offer:offer)
                                 }
                                 .frame(maxWidth:photo ? 270 : nil,alignment:.leading)
                                 .contentShape(Rectangle())

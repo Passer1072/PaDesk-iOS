@@ -276,6 +276,20 @@ struct PaDotRoom: View {
                                 .font(.subheadline).multilineTextAlignment(.center).foregroundStyle(style.muted).padding(.horizontal)
                         } else if model.loading { ProgressView().padding() }
                     }
+                    ForEach(model.currentPosts) { turn in
+                        VStack(alignment:.trailing,spacing:4) {
+                            Text(verbatim:turn.post.text)
+                                .padding(12).background(style.outgoing,in:RoundedRectangle(cornerRadius:style.radius))
+                            Text(turn.stale ? "审批已变更" : turn.failed ? "未确认送达" : "发送中")
+                                .font(.caption).foregroundStyle(turn.failed ? style.warning : style.muted)
+                            if turn.failed {
+                                HStack {
+                                    if !turn.stale { Button("重试") { Task { await model.deliverPost(turn.id) } } }
+                                    Button("移除") { model.dropPost(turn.id) }
+                                }.font(.caption)
+                            }
+                        }.frame(maxWidth:.infinity,alignment:.trailing)
+                    }
                     ForEach(model.messages) { message in
                         VStack(spacing:10) {
                             if model.index.moments.contains(message.id) {
@@ -506,7 +520,6 @@ struct PaDotRoom: View {
     private var composer: some View {
         let input = Binding(get:{ model.text },set:{ model.edit($0,visibleApproval:visibleTarget) })
         return VStack(spacing:4) {
-            pendingRows
             if let reply = model.reply {
                 HStack {
                     Text(verbatim:(reply.replyDecision == nil ? "引用 · " : "答复 · ") + reply.content)

@@ -440,7 +440,7 @@ struct PetiteTools: View {
         dismiss()
     }
     private var modelPanel: some View {
-        Section("仅此一轮") {
+        Section("当前对话") {
             Picker("订阅 CLI",selection:$provider) {
                 Text("跟随原机").tag("")
                 let available = (host?.providers ?? []).filter(\.available)
@@ -468,14 +468,18 @@ struct PetiteTools: View {
                 if !effort.isEmpty && !levels.contains(effort) { Text(verbatim:effort).tag(effort) }
             }
             Button("恢复默认") { clearChoice() }.disabled(loading)
-            Button("应用到本轮") {
+            Button("保存到当前对话") {
                 guard model.key == bound else { return }
-                model.turn.provider = provider.isEmpty || lockedProvider != nil ? nil : provider
-                model.turn.model = choice.isEmpty ? nil : choice
-                model.turn.effort = effort.isEmpty ? nil : effort
+                if !sessionID.isEmpty {
+                    run("sessions.configure",["model":.string(choice),"effort":.string(effort)])
+                } else {
+                    model.turn.provider = provider.isEmpty || lockedProvider != nil ? nil : provider
+                    model.turn.model = choice.isEmpty ? nil : choice
+                    model.turn.effort = effort.isEmpty ? nil : effort
+                }
                 dismiss()
             }.disabled(loading)
-            Text("CLI 使用订阅额度，发送后恢复原有选择。").font(.footnote).foregroundStyle(style.muted)
+            Text("只改当前对话。新会话使用设置里的默认模型和思考。").font(.footnote).foregroundStyle(style.muted)
         }
     }
 }

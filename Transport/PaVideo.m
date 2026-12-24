@@ -35,6 +35,17 @@ RTCRtpTransceiver *PaAddVideoReceiver(RTCPeerConnectionFactory *factory, RTCPeer
     if (!receiver || ![receiver setCodecPreferences:codecs error:&error] || error) return nil;
     return receiver;
 }
+RTCRtpTransceiver *PaAddAudioReceiver(RTCPeerConnection *connection) {
+    RTCRtpTransceiverInit *settings = [[RTCRtpTransceiverInit alloc] init];
+    settings.direction = RTCRtpTransceiverDirectionRecvOnly;
+    return [connection addTransceiverOfType:RTCRtpMediaTypeAudio init:settings];
+}
+void PaSetRemoteAudioEnabled(RTCPeerConnection *connection, BOOL enabled) {
+    for (RTCRtpTransceiver *transceiver in connection.transceivers) {
+        RTCMediaStreamTrack *track = transceiver.receiver.track;
+        if ([track.kind isEqualToString:kRTCMediaStreamTrackKindAudio]) track.isEnabled = enabled;
+    }
+}
 void PaAttachRenderer(RTCVideoTrack *track, id<RTCVideoRenderer> renderer) { [track addRenderer:renderer]; }
 void PaDetachRenderer(RTCVideoTrack *track, id<RTCVideoRenderer> renderer) { [track removeRenderer:renderer]; }
 

@@ -15,7 +15,7 @@ struct ChannelFrame: Sendable {
     let binary: Bool
 }
 
-/// A single offer, no audio or local capture tracks. Trickle and receive-only H.264 are opt-in.
+/// A single offer with optional receive-only H.264 and system audio. Trickle is opt-in.
 /// Delegates only hand packets to a bounded queue and never perform disk I/O or decode an image.
 final class RTCLine: NSObject, @unchecked Sendable {
     static let factory: RTCPeerConnectionFactory = {
@@ -28,7 +28,9 @@ final class RTCLine: NSObject, @unchecked Sendable {
     }
     static var supportsVideo: Bool { PaSupportsH264(factory) }
     private let video: RTCRtpTransceiver?
+    private let audio: RTCRtpTransceiver?
     var videoTrack: RTCVideoTrack? { video?.receiver.track as? RTCVideoTrack }
+    var wantsAudio: Bool { audio != nil }
     private let connection: RTCPeerConnection
     private let channels: [Channel: RTCDataChannel]
     private let input: AsyncThrowingStream<ChannelFrame, Error>.Continuation
@@ -63,10 +65,11 @@ final class RTCLine: NSObject, @unchecked Sendable {
         }
     }
 
-    init(remote: Bool, h264: Bool = false, home: Bool = false, turn: RemoteTURN? = nil,
+    init(remote: Bool, h264: Bool = false, audio: Bool = false, home: Bool = false, turn: RemoteTURN? = nil,
          trace: (@MainActor @Sendable (String) -> Void)? = nil,
          measurement: (@MainActor @Sendable (String, Int) -> Void)? = nil) throws {
-        guard !home || (!h264 && !remote), turn == nil || (remote && !h264) else { throw PaError.mismatch }
+        guard !home || (!h264 && !audio && !remote), turn == nil || (remote && !h264 && !audio),
+              !audio || remote else { throw PaError.mismatch }
         desktop = remote || home
         relayOnly = turn != nil
         self.trace = trace
@@ -99,6 +102,13 @@ final class RTCLine: NSObject, @unchecked Sendable {
             }
             video = receiver
         } else { video = nil }
+        if remote && audio {
+            guard let receiver = PaAddAudioReceiver(pc) else {
+                pc.close()
+                throw PaError.invalid("当前设备不能接收系统声音")
+            }
+            self.audio = receiver
+        } else { self.audio = nil }
         let labels: [Channel] = remote ? [.control, .pointer, .screen] : (home ? [.home] : [.archive])
         var result: [Channel: RTCDataChannel] = [:]
         for label in labels {
@@ -270,9 +280,11 @@ final class RTCLine: NSObject, @unchecked Sendable {
         guard !isStopped, answer.utf8.count <= 65_536, answer.hasPrefix("v=0"), !answer.contains("\0")
         else { throw PaError.mismatch }
         let media = answer.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("m=") }
+        let sections = 1 + (video == nil ? 0 : 1) + (audio == nil ? 0 : 1)
         guard media.filter({ $0.hasPrefix("m=application ") }).count == 1,
               media.filter({ $0.hasPrefix("m=video ") }).count == (video == nil ? 0 : 1),
-              media.count == (video == nil ? 1 : 2) else { throw PaError.mismatch }
+              media.filter({ $0.hasPrefix("m=audio ") }).count == (audio == nil ? 0 : 1),
+              media.count == sections else { throw PaError.mismatch }
         if video != nil {
             guard answer.contains("a=sendonly"), answer.uppercased().contains("H264/90000") else { throw PaError.mismatch }
         }
@@ -371,6 +383,10 @@ final class RTCLine: NSObject, @unchecked Sendable {
               channel.sendData(RTCDataBuffer(data: data, isBinary: binary)) else { throw PaError.disconnected }
     }
 
+    func setAudioEnabled(_ enabled: Bool) {
+        PaSetRemoteAudioEnabled(connection, enabled)
+    }
+
     func videoStats(_ completion: @escaping (Int,Int,Int,Int,Int) -> Void) {
         PaReadRemoteStats(connection) { drops, elapsed, emitted, jitter, rtt in
             completion(Int(drops), Int(elapsed), Int(emitted), Int(jitter), Int(rtt))
@@ -397,7 +413,9 @@ extension RTCLine: RTCPeerConnectionDelegate, RTCDataChannelDelegate {
         if stateChanged == .closed { fail() }
     }
     func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {
-        if video == nil || !stream.audioTracks.isEmpty || stream.videoTracks.count > 1 { fail() }
+        if stream.videoTracks.count > 1 || stream.audioTracks.count > 1 { fail() }
+        if video == nil && !stream.videoTracks.isEmpty { fail() }
+        if audio == nil && !stream.audioTracks.isEmpty { fail() }
     }
     func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
     func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) {}

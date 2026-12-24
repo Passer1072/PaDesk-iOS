@@ -9,6 +9,8 @@ struct DotPreferenceView: View {
     @State private var catalog: DotModels?
     @State private var error: String?
     @State private var saving = false
+    @State private var childModel = ""
+    @State private var childEffort = ""
 
     var body: some View {
         Form {
@@ -30,16 +32,31 @@ struct DotPreferenceView: View {
                         Text("高").tag("high")
                         Text("最高").tag("xhigh")
                     }
+                    Picker("子代理模型",selection:$childModel) {
+                        Text("跟随主模型").tag("")
+                        if !selected.manual_model.isEmpty { Text(verbatim:selected.manual_model).tag(selected.manual_model) }
+                    }
+                    Picker("子代理思考",selection:$childEffort) {
+                        Text("跟随主模型").tag("")
+                        Text("关闭").tag("none")
+                        Text("低").tag("low")
+                        Text("中").tag("medium")
+                        Text("高").tag("high")
+                    }.disabled(childModel.isEmpty)
                 } header: {
                     Text(verbatim:profile.provider)
                 } footer: {
-                    Text("切换预设会重置手动选择，已提交的任务沿用原设置。")
+                    Text("只改当前对话。新会话使用 PaDot 设置里的默认模型和思考。")
                 }.listRowBackground(style.card)
                 Button("保存选择") {
                     saving = true
                     Task {
                         defer { saving = false }
-                        do { try await model.save(selected); dismiss() }
+                        do {
+                            try await model.saveThread(model:selected.manual_model,effort:selected.manual_effort,
+                                                       childModel:childModel,childEffort:childEffort)
+                            dismiss()
+                        }
                         catch PaError.api(409,_) {
                             self.choices = nil
                             self.error = "设置已在其他设备上更改，请重新加载后再选择。"
@@ -50,7 +67,11 @@ struct DotPreferenceView: View {
             } else if error == nil { ProgressView() }
         }
         .disabled(saving).page(style).navigationTitle("模型与预设")
-        .task { if choices == nil { await load() } }
+        .task {
+            if choices == nil { await load() }
+            childModel = model.currentThread.child_model ?? ""
+            childEffort = model.currentThread.child_effort ?? ""
+        }
     }
     private func modelLink(_ p:DotProfile, _ selected:DotChoices) -> some View {
         let key = selected.resolved(p)
@@ -81,7 +102,10 @@ struct DotPreferenceView: View {
             let p = try await model.api.dotProfile()
             let list = try await model.api.dotModels()
             profile = p
-            choices = DotChoices(p)
+            var selected = DotChoices(p)
+            if let chosen = model.currentThread.model, !chosen.isEmpty { selected.manual_model = chosen }
+            if let chosen = model.currentThread.effort, !chosen.isEmpty { selected.manual_effort = chosen }
+            choices = selected
             catalog = list
         } catch { self.error = error.localizedDescription }
     }

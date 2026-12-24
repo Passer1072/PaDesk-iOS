@@ -5,7 +5,7 @@ func checkViewerProfiles() throws {
         for preset in ViewerPreset.allCases {
             let option = preset.settings(video:video)
             try expect((640...(video ? 2560 : 1920)).contains(option.width))
-            try expect((3...(video ? 60 : 24)).contains(option.fps))
+            try expect((3...(video ? 120 : 24)).contains(option.fps))
             try expect((35...85).contains(option.quality))
         }
     }

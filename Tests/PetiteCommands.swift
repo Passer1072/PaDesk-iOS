@@ -101,6 +101,7 @@ func testPetiteCommands() throws {
         "sessions.pin":["pinned":.bool(true)],"sessions.archive":["archived":.bool(true)],
         "sessions.context":[:],"sessions.compact":[:],"sessions.fork":["title":.string("c")],
         "sessions.steer":["taskId":.string("test"),"text":.string("Continue")],
+        "sessions.configure":["model":.string("gpt"),"effort":.string("high")],
         "models.list":["provider":.string("codex")],"notes.list":[:],
         "notes.save":["title":.string("A"),"text":.string("B")],
         "instructions.list":[:],"plugins.list":[:],"workbench.summary":[:]
