@@ -57,8 +57,39 @@ struct Chat: View {
     }
 
     var body: some View {
+        chatAlerts(chatSheets(chatChrome))
+    }
+
+    private var chatChrome: some View {
+        chatCanvas
+            .background((style.layout == 0 && style.glass ? Color.clear : style.paper.opacity(style.glass ? 0.55 : 1.0)).ignoresSafeArea())
+            .navigationTitle(desk.display(peer)).navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden,for:.tabBar)
+            .toolbar {
+                ToolbarItem(placement:.principal) {
+                    HStack(spacing:6) {
+                        Circle().fill(peer.online ? style.good : style.muted).frame(width:8,height:8)
+                        Text(verbatim:desk.display(peer)).font(.headline).lineLimit(1)
+                    }.accessibilityLabel(Text("\(desk.display(peer))，\(peer.online ? "在线" : "离线")"))
+                }
+                ToolbarItem(placement:.topBarTrailing) { controls }
+            }
+            .onDrop(of:[UTType.fileURL,UTType.data],isTargeted:nil) { providers in
+                receive(providers)
+                return true
+            }
+            .onChange(of:mode) { _,value in if value != .messages { model.setVisible([]) } }
+            .task(id:jumping) {
+                guard let destination = jumping else { return }
+                do { try await Task.sleep(for:.milliseconds(350)) } catch { return }
+                if jumping == destination { jumping = nil }
+            }
+            .onDisappear { focused = false; model.setVisible([]); preparing?.cancel() }
+    }
+
+    private var chatCanvas: some View {
         @Bindable var model = model
-        VStack(spacing:0) {
+        return VStack(spacing:0) {
             if !compact && !searching && (style.layout == 2 || mode != .messages) {
                 Picker("内容",selection:$mode) {
                     ForEach(Mode.allCases,id:\.self) { item in Text(item.rawValue).tag(item) }
@@ -104,85 +135,70 @@ struct Chat: View {
                 if mode == .messages { composer }
             }
         }
-        .background((style.layout == 0 && style.glass ? Color.clear : style.paper.opacity(style.glass ? 0.55 : 1.0)).ignoresSafeArea())
-        .navigationTitle(desk.display(peer)).navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden,for:.tabBar)
-        .toolbar {
-            ToolbarItem(placement:.principal) {
-                HStack(spacing:6) {
-                    Circle().fill(peer.online ? style.good : style.muted).frame(width:8,height:8)
-                    Text(verbatim:desk.display(peer)).font(.headline).lineLimit(1)
-                }.accessibilityLabel(Text("\(desk.display(peer))，\(peer.online ? "在线" : "离线")"))
-            }
-            ToolbarItem(placement:.topBarTrailing) { controls }
-        }
-        .onDrop(of:[UTType.fileURL,UTType.data],isTargeted:nil) { providers in
-            receive(providers)
-            return true
-        }
-        .onChange(of:mode) { _,value in if value != .messages { model.setVisible([]) } }
-        .task(id:jumping) {
-            guard let destination = jumping else { return }
-            do { try await Task.sleep(for:.milliseconds(350)) } catch { return }
-            if jumping == destination { jumping = nil }
-        }
-        .onDisappear { focused = false; model.setVisible([]); preparing?.cancel() }
-        .sheet(item:$photo) { item in AttachmentPreview(desk:desk,item:item).id(item.id) }
-        .sheet(item:$prepared) { document in
-            if document.file.canPreview {
-                AttachmentPreview(desk:desk,item:document.file.item,documentURL:document.url)
-            } else {
-                ExportDocument(url:document.url) { prepared = nil }
-            }
-        }
-        .sheet(item:$detail) { AttachmentView(desk:desk,file:$0) }
-        .sheet(isPresented:$cleaning) {
-            NavigationStack {
-                ConversationCleanup(desk:desk,device:peer)
-                    .toolbar { ToolbarItem(placement:.cancellationAction) { Button("完成") { cleaning = false } } }
-            }
-        }
-        .sheet(item:$transfer) { job in
-            AttachmentView(desk:desk,file:AttachmentRef(job.ticket.item,from:job.ticket.sender,to:job.ticket.recipient))
-        }
-        .sheet(isPresented:$voice) { VoiceComposer(desk:desk,peer:peer).presentationDetents([.medium,.large]) }
-        .sheet(isPresented:Binding(get:{ selectedForward != nil },set:{ if !$0 { selectedForward = nil } })) {
-            if let selectedForward { ForwardPicker(desk:desk,content:selectedForward) }
-        }
-        .confirmationDialog("申请共享 \(desk.display(peer)) 的主屏幕",isPresented:$choosingRemote,titleVisibility:.visible) {
-            Button("仅查看") { startRemote(false) }
-            Button("请求鼠标与键盘操作") { startRemote(true) }
-            Button("取消",role:.cancel) {}
-        } message: { Text("每次均须由 Windows 主机批准。批准后将通过直连交换网络地址。") }
-        .alert("前往外部网站？",isPresented:Binding(get:{ pendingLink != nil },set:{ if !$0 { pendingLink = nil } }),
-               presenting:pendingLink) { link in
-            Button("取消",role:.cancel) {}
-            Button("打开") { openURL(link) }
-        } message: { link in Text(verbatim:link.absoluteString) }
-        .alert("撤回消息？",isPresented:Binding(get:{ pendingRetract != nil },set:{ if !$0 { pendingRetract = nil } }),
-               presenting:pendingRetract) { row in
-            Button("取消",role:.cancel) {}
-            Button("撤回",role:.destructive) {
-                desk.perform {
-                    desk.queue.retract(row.id)
-                    try await desk.api.retract(row.id)
-                    try await model.update(row.id,event:"retract")
+    }
+
+    private func chatSheets<Content: View>(_ content: Content) -> some View {
+        content
+            .sheet(item:$photo) { item in AttachmentPreview(desk:desk,item:item).id(item.id) }
+            .sheet(item:$prepared) { document in
+                if document.file.canPreview {
+                    AttachmentPreview(desk:desk,item:document.file.item,documentURL:document.url)
+                } else {
+                    ExportDocument(url:document.url) { prepared = nil }
                 }
             }
-        } message: { _ in Text("对方将无法再从聊天下载附件，已保存的副本仍会保留。") }
-        .alert("仅从本机删除？",isPresented:Binding(get:{ pendingDelete != nil },set:{ if !$0 { pendingDelete = nil } }),
-               presenting:pendingDelete) { row in
-            Button("取消",role:.cancel) {}
-            Button("本机删除",role:.destructive) { desk.perform { try await model.removeLocal(row.id) } }
-        } message: { _ in Text("此消息将在本机隐藏。对方的消息和云端归档不受影响。") }
-        .archiveConfirmation(desk,cloud:archive) { job in
-            model.rows.contains { !$0.message.retracted && $0.body?.attachment == job.ticket.file
-                && $0.originalFrom == desk.me.id && $0.originalTo == peer.id }
-        }
-        .onChange(of:archive.notice) { _,message in
-            if let message { localError = message; archive.notice = nil }
-        }
-        .messageAlert($localError)
+            .sheet(item:$detail) { AttachmentView(desk:desk,file:$0) }
+            .sheet(isPresented:$cleaning) {
+                NavigationStack {
+                    ConversationCleanup(desk:desk,device:peer)
+                        .toolbar { ToolbarItem(placement:.cancellationAction) { Button("完成") { cleaning = false } } }
+                }
+            }
+            .sheet(item:$transfer) { job in
+                AttachmentView(desk:desk,file:AttachmentRef(job.ticket.item,from:job.ticket.sender,to:job.ticket.recipient))
+            }
+            .sheet(isPresented:$voice) { VoiceComposer(desk:desk,peer:peer).presentationDetents([.medium,.large]) }
+            .sheet(isPresented:Binding(get:{ selectedForward != nil },set:{ if !$0 { selectedForward = nil } })) {
+                if let selectedForward { ForwardPicker(desk:desk,content:selectedForward) }
+            }
+    }
+
+    private func chatAlerts<Content: View>(_ content: Content) -> some View {
+        content
+            .confirmationDialog("申请共享 \(desk.display(peer)) 的主屏幕",isPresented:$choosingRemote,titleVisibility:.visible) {
+                Button("仅查看") { startRemote(false) }
+                Button("请求鼠标与键盘操作") { startRemote(true) }
+                Button("取消",role:.cancel) {}
+            } message: { Text("每次均须由 Windows 主机批准。批准后将通过直连交换网络地址。") }
+            .alert("前往外部网站？",isPresented:Binding(get:{ pendingLink != nil },set:{ if !$0 { pendingLink = nil } }),
+                   presenting:pendingLink) { link in
+                Button("取消",role:.cancel) {}
+                Button("打开") { openURL(link) }
+            } message: { link in Text(verbatim:link.absoluteString) }
+            .alert("撤回消息？",isPresented:Binding(get:{ pendingRetract != nil },set:{ if !$0 { pendingRetract = nil } }),
+                   presenting:pendingRetract) { row in
+                Button("取消",role:.cancel) {}
+                Button("撤回",role:.destructive) {
+                    desk.perform {
+                        desk.queue.retract(row.id)
+                        try await desk.api.retract(row.id)
+                        try await model.update(row.id,event:"retract")
+                    }
+                }
+            } message: { _ in Text("对方将无法再从聊天下载附件，已保存的副本仍会保留。") }
+            .alert("仅从本机删除？",isPresented:Binding(get:{ pendingDelete != nil },set:{ if !$0 { pendingDelete = nil } }),
+                   presenting:pendingDelete) { row in
+                Button("取消",role:.cancel) {}
+                Button("本机删除",role:.destructive) { desk.perform { try await model.removeLocal(row.id) } }
+            } message: { _ in Text("此消息将在本机隐藏。对方的消息和云端归档不受影响。") }
+            .archiveConfirmation(desk,cloud:archive) { job in
+                model.rows.contains { !$0.message.retracted && $0.body?.attachment == job.ticket.file
+                    && $0.originalFrom == desk.me.id && $0.originalTo == peer.id }
+            }
+            .onChange(of:archive.notice) { _,message in
+                if let message { localError = message; archive.notice = nil }
+            }
+            .messageAlert($localError)
     }
 
     private func endSearch() {
