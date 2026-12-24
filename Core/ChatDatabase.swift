@@ -4,6 +4,7 @@ import SQLite3
 struct LocalPage {
     let rows: [ChatRow]
     let hasMore: Bool
+    var recordBytes: [String:Int] = [:]
 }
 struct LocalSummary: Equatable {
     var count = 0
@@ -17,10 +18,11 @@ struct LocalSelection {
     var until: Int?
     var kind: Kind?
     var minBytes = 0
+    var query = ""
     func includes(_ row: ChatRow, bytes: Int) -> Bool {
         (ids?.contains(row.id) ?? true) && row.message.created_at >= (since ?? 0)
             && row.message.created_at < (until ?? Int.max)
-            && (kind == nil || row.body?.kind == kind) && bytes >= minBytes
+            && (kind == nil || row.body?.kind == kind) && bytes >= minBytes && row.matches(query)
     }
 }
 
@@ -152,13 +154,15 @@ actor ChatDatabase {
         if let peer { sql += " AND peer=?"; args.append(.text(try tag(peer, "p"))) }
         return try statement(sql + " ORDER BY seq DESC", args) { stmt in
             var result = [ChatRow]()
+            var sizes = [String:Int]()
             while let (row, bytes) = try next(stmt) {
                 if row.message.retracted && row.message.seq <= boundary { continue }
                 guard filter.includes(row, bytes: bytes), row.matches(query) else { continue }
-                if result.count == limit { return LocalPage(rows: result.reversed(), hasMore: true) }
+                if result.count == limit { return LocalPage(rows: result.reversed(), hasMore: true,recordBytes:sizes) }
                 result.append(row)
+                sizes[row.id] = bytes
             }
-            return LocalPage(rows: result.reversed(), hasMore: false)
+            return LocalPage(rows: result.reversed(), hasMore: false,recordBytes:sizes)
         }
     }
     @discardableResult private func save(_ incoming: ChatRow, preserve: Bool = false) throws -> Bool {
@@ -264,7 +268,7 @@ actor ChatDatabase {
         if let conversation {
             let f = preview.filter
             guard conversation != device, f.peer == conversation, f.ids == nil, f.kind == nil,
-                  f.since == nil, f.until == nil, f.minBytes == 0 else { throw PaError.mismatch }
+                  f.since == nil, f.until == nil, f.minBytes == 0, f.query.isEmpty else { throw PaError.mismatch }
         }
         try transaction {
             try run("CREATE TEMP TABLE IF NOT EXISTS removals(id TEXT PRIMARY KEY NOT NULL)")

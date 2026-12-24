@@ -15,6 +15,7 @@ struct DotProfile: Decodable {
     }
     let revision: Int
     let monthly_micros, task_micros: Int
+    var concurrency: Int? = nil
     let provider, model, effort, preset, manual_model, manual_effort: String
     let presets: [Preset]
     var caption: String {
@@ -109,6 +110,7 @@ struct DotUsage: Decodable {
 }
 struct DotBudget: Encodable, Equatable {
     let revision, monthly_micros, task_micros: Int
+    var concurrency: Int? = nil
     // Use integer arithmetic. Reject grouping, signs, exponents and extra precision.
     static func parse(_ text: String, separator: String = Locale.current.decimalSeparator ?? ".") -> Int? {
         var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -140,6 +142,9 @@ struct DotSchedule: Decodable, Identifiable {
 struct DotProject: Decodable, Identifiable {
     let id, name, mode: String
     let share_summary: Bool
+    var revision: Int? = nil
+    var provider: String? = nil
+    var device_id: String? = nil
     var caption: String {
         let policy = mode == "manual" ? "逐次审批" : mode == "auto" ? "自动审批" : "不审批"
         return name + " · " + policy + (share_summary ? " · 分享摘要" : "")
@@ -148,6 +153,7 @@ struct DotProject: Decodable, Identifiable {
 struct DotArtifact: Decodable, Identifiable {
     let id, name: String
     let size: Int
+    var previewable: Bool { name.lowercased().hasSuffix(".jpg") && (1...2_000_000).contains(size) }
 }
 struct DotApproval: Decodable { let id, summary: String }
 struct DotReference: Encodable, Equatable {
@@ -195,6 +201,18 @@ struct DotTask: Decodable, Identifiable {
     let approval: DotApproval?
     let reference_name: String?
     var decision_id: String? = nil
+    var decision_notice: Bool? = nil
+    var decision_kind: String? = nil
+    var can_approve: Bool? = nil
+    var approval_followup: Int? = nil
+    var lane: String? = nil
+    var statusText: String {
+        if needsCostReview { return "等待费用确认" }
+        if !finished && children.contains(where:{ Self.needsCostReview(status:$0.status,result:$0.result) }) {
+            return "子代理等待费用确认"
+        }
+        return lane == "foreground" && status == "running" ? "正在回复" : Self.label(status)
+    }
     let children: [Child]
     var finished: Bool { ["done","cancelled","failed","partial","uncertain"].contains(status) }
     static func label(_ status: String) -> String {
@@ -231,6 +249,7 @@ struct DotMessage: Decodable, Identifiable {
 struct DotPost: Encodable {
     var quote_id: Int? = nil
     var reply_to: String? = nil
+    var approval_anchor: Int? = nil
     var context: [String:String]? = nil
     let client_id, text: String
     let task_id, project_id: String?
@@ -252,8 +271,9 @@ extension API {
     func dotSaveBudget(_ value: DotBudget) async throws -> DotProfile { try await dotPatch("profile", value) }
 
     func dotArtifact(_ item: DotArtifact) async throws -> Data {
-        struct File: Decodable { let data: String }
+        struct File: Decodable { let name, data: String }
         let file: File = try await call("GET","/padot/artifacts/\(dotID(item.id))")
+        guard file.name == item.name, item.size > 0 else { throw PaError.mismatch }
         return try Wire.b64(file.data, length:item.size)
     }
     private func dotDelete(_ collection: String, _ id: String) async throws {
@@ -320,10 +340,49 @@ final class DotSession {
     private(set) var profile: DotProfile?
     private(set) var projects: [DotProject] = []
     private(set) var notice: String?
-    var text = ""
-    var reply: DotMessage?
-    var project: DotProject?
-    var reference: DotReference? { didSet { retry = nil; mailStaged = false; mailBinding = nil } }
+    struct Pending: Identifiable {
+        let post: DotPost
+        var id: String { post.client_id }
+        var sending = false
+        var failed = false
+        var stale = false
+    }
+    private var pending: [Pending] = []
+    var currentPosts: [Pending] { pending.filter { ($0.post.thread_id ?? "default") == threadID } }
+    var plainTurn: Bool { reference == nil && !mailStaged && reply == nil && project == nil }
+    var pollMilliseconds: Int {
+        if notice != nil { return 8000 }
+        if messages.contains(where:{ $0.task.lane == "foreground" && $0.task.status == "running" }) { return 360 }
+        return messages.contains(where:{ !$0.task.finished }) ? 1100 : 2500
+    }
+    private var typedFor: DotApprovalTarget?
+    var text = "" { didSet { typedFor = nil } }
+    var reply: DotMessage? { didSet { typedFor = nil } }
+    var project: DotProject? { didSet { typedFor = nil } }
+    var reference: DotReference? { didSet { typedFor = nil; retry = nil; mailStaged = false; mailBinding = nil } }
+
+    // A restored draft, re-edited request or result inserted by code cannot
+    // acquire the approval that happens to be on screen later.
+    func edit(_ input: String, visibleApproval: DotApprovalTarget?) {
+        let started = text.isEmpty ? visibleApproval : typedFor
+        text = input
+        if !input.isEmpty, started == currentApproval { typedFor = started }
+    }
+
+    func releaseApproval() { typedFor = nil }
+
+    var currentApproval: DotApprovalTarget? {
+        guard active, !currentThread.archived, reply == nil, project == nil, reference == nil,
+              !mailStaged, notice == nil else { return nil }
+        guard let target = index.approval,
+              !pending.contains(where:{ $0.post.approval_anchor == target.id && !$0.stale }) else { return nil }
+        return target
+    }
+
+    func approvalAnchor(visible: DotApprovalTarget?) -> Int? {
+        guard let typedFor, typedFor == visible, typedFor == currentApproval else { return nil }
+        return typedFor.id
+    }
     private var mailBinding: String?
     private(set) var mailStaged = false
     private(set) var active = true
@@ -346,10 +405,19 @@ final class DotSession {
     private(set) var roomID = UUID()
     private var threadRequest = UUID()
     private var creation: (title:String,id:String)?
+    private let threadStorageKey: String?
     private(set) var legacyThreads = false
     var currentThread: DotThread { threads.first { $0.id == threadID } ?? .main }
 
-    init(api: API) { self.api = api }
+    init(api: API, storageKey: String? = nil) {
+        self.api = api
+        self.threadStorageKey = storageKey
+        if let key = storageKey,
+           let saved = UserDefaults.standard.string(forKey: key),
+           (try? Wire.checked(saved)) != nil {
+            self.threadID = saved
+        }
+    }
 
     private func activate(_ id: String) {
         guard id != threadID, active, !sending else { return }
@@ -359,6 +427,9 @@ final class DotSession {
         }
         let saved = drafts.removeValue(forKey:id)
         threadID = id
+        if let key = threadStorageKey {
+            UserDefaults.standard.set(id, forKey: key)
+        }
         roomID = UUID()
         messages = []
         loaded = false
@@ -386,8 +457,14 @@ final class DotSession {
         threadRequest = ticket
         let list: [DotThread]
         do { list = try await api.dotThreads() }
-        catch PaError.api(404,_) where threadID == "default" {
-            if threadRequest == ticket { legacyThreads = true }
+        catch PaError.api(404,_) {
+            if threadRequest == ticket {
+                legacyThreads = true
+                if threadID != "default" {
+                    activate("default")
+                    await refresh()
+                }
+            }
             return
         }
         guard active, ticket == threadRequest else { return }
@@ -428,6 +505,7 @@ final class DotSession {
         active = false
         roomID = UUID()
         drafts.removeAll()
+        pending.removeAll()
         messages = []
         reference = nil
         text = ""
@@ -466,7 +544,47 @@ final class DotSession {
         text = prompt
     }
 
-    func submit() async throws {
+    // Capture an immutable request synchronously on tap. A slow HTTP receipt
+    // must not block another turn or clear its draft after a thread switch.
+    func beginPlain(visibleApproval: DotApprovalTarget?) throws -> String {
+        let body = text.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard active, !sending, plainTurn, currentThread.id == threadID, !currentThread.archived,
+              !body.isEmpty else { throw PaError.invalid("请核对当前会话和待发内容") }
+        guard body.utf8.count <= 16000 else { throw PaError.invalid("任务内容超过 16000 字节，请分段发送") }
+        let post = DotPost(approval_anchor:approvalAnchor(visible:visibleApproval),context:suiteContext,
+                           client_id:Wire.id(),text:body,task_id:nil,project_id:nil,reference:nil,
+                           gmail_binding_id:nil,thread_id:threadID == "default" ? nil : threadID)
+        pending.append(Pending(post:post))
+        text = ""
+        retry = nil
+        return post.client_id
+    }
+    func dropPost(_ id: String) {
+        pending.removeAll { $0.id == id && $0.failed && !$0.sending }
+    }
+    func deliverPost(_ id: String) async {
+        struct Receipt: Decodable { let task_id:String }
+        guard active, let index = pending.firstIndex(where:{ $0.id == id }),
+              !pending[index].sending, !pending[index].stale else { return }
+        let post = pending[index].post
+        pending[index].sending = true
+        pending[index].failed = false
+        do {
+            let result: Receipt = try await api.post("/padot/messages",post)
+            _ = try dotID(result.task_id)
+            pending.removeAll { $0.id == id }
+        } catch {
+            guard active, let i = pending.firstIndex(where:{ $0.id == id }) else { return }
+            pending[i].sending = false
+            pending[i].failed = true
+            if case PaError.api(let status,_) = error, post.approval_anchor != nil, status == 409 || status == 404 {
+                pending[i].stale = true
+            } else { return }
+        }
+        if active && (post.thread_id ?? "default") == threadID { await refresh() }
+    }
+
+    func submit(visibleApproval: DotApprovalTarget? = nil) async throws {
         struct Reply: Decodable { let task_id: String }
         let body = text.trimmingCharacters(in:.whitespacesAndNewlines)
         guard active, !sending, !body.isEmpty else { return }
@@ -497,11 +615,13 @@ final class DotSession {
                 throw PaError.invalid("草稿已更改，任务未发送")
             }
         }
-        let decision = reply?.task.decision_id
+        let decision = reply?.replyDecision
+        if decision != nil && reference != nil { throw PaError.invalid("请先移除参考资料再答复待办") }
+        let anchor = approvalAnchor(visible:visibleApproval)
         let quote = decision == nil ? reply?.id : nil
         if retry?.text != body || retry?.quote_id != quote || retry?.reply_to != decision ||
-            retry?.context != suiteContext || retry?.project_id != projectID {
-            retry = DotPost(quote_id:quote,reply_to:decision,context:suiteContext,
+            retry?.approval_anchor != anchor || retry?.context != suiteContext || retry?.project_id != projectID {
+            retry = DotPost(quote_id:quote,reply_to:decision,approval_anchor:anchor,context:suiteContext,
                             client_id:Wire.id(),text:body,task_id:nil,project_id:projectID,reference:reference,
                             gmail_binding_id:mailStaged ? mailBinding : nil,
                             thread_id:threadID == "default" ? nil : threadID)
@@ -509,6 +629,13 @@ final class DotSession {
         guard let post = retry else { return }
         let replyID: Reply
         do { replyID = try await api.post("/padot/messages", post) }
+        catch PaError.api(let status,_) where (status == 409 || status == 404) && (anchor != nil || decision != nil) {
+            retry = nil
+            typedFor = nil
+            reply = nil
+            await refresh()
+            throw PaError.invalid("待办已变化，请核对最新通知后重新答复")
+        }
         catch PaError.api(409,_) where mailStaged {
             clearMail()
             throw PaError.invalid("授权或任务状态已变更，请刷新并重新选择邮件")

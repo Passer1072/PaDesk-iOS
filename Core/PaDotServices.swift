@@ -31,7 +31,21 @@ struct DotPairPreview: Decodable {
     }
 }
 
+// A suite project belongs to a specific PC. Never treat its id as a legacy
+// /padot/projects grant or copy its path or conversations into PaDot.
+struct DotSuiteDirectory: Decodable {
+    struct Computer: Identifiable, Decodable {
+        struct Project: Identifiable, Decodable { let id, name: String }
+        let id, name, platform: String
+        let online: Bool
+        let projects: [Project]
+    }
+    let computers: [Computer]
+}
+
 extension API {
+    func dotSuiteDirectory() async throws -> DotSuiteDirectory { try await call("GET","/suite/state") }
+
     func dotConfiguredKeys() async throws -> Set<String> {
         struct Summary: Decodable { let configured: [String] }
         let summary: Summary = try await call("GET","/padot/models")

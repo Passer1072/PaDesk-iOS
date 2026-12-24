@@ -41,6 +41,47 @@ struct StoredRow: Identifiable {
     let seq, created: Int
     let summary: String
     let archived: Bool
+    let bytes: Int?
+}
+
+extension LocalSelection {
+    // PaCore can select whole peers or dates, but never sees decrypted text
+    // or type. Dropping a client-side filter here would widen deletion.
+    var requiresExplicitCloudSelection: Bool { kind != nil || minBytes > 0 || !query.isEmpty }
+
+    func cloudScope() throws -> HistoryScope {
+        if let ids {
+            guard (1...40).contains(ids.count), ids.allSatisfy(Wire.validID) else { throw PaError.mismatch }
+            return HistoryScope(ids:ids.sorted())
+        }
+        guard !requiresExplicitCloudSelection else { throw PaError.invalid("请勾选要清理的云端记录") }
+        return HistoryScope(peer:peer,since:since,until:until)
+    }
+
+    func cloudRow(_ index: IndexRow, cached: ChatRow?, me: String) throws -> StoredRow? {
+        guard index.archived, !index.retracted, index.created_at >= (since ?? 0),
+              index.created_at < (until ?? Int.max), (index.chat_bytes ?? 0) >= minBytes else { return nil }
+        let device = try index.packet.peer(me)
+        guard peer == nil || peer == device else { throw PaError.mismatch }
+        let local = cached.flatMap { row in
+            index.original(row) && !row.message.retracted && row.body != nil ? row : nil
+        }
+        let category: Kind? = index.transfer_id == nil ? .text : local?.body?.kind
+        guard kind == nil || kind == category, query.isEmpty || local?.matches(query) == true else { return nil }
+        return StoredRow(id:index.id,peer:device,seq:index.seq,created:index.created_at,
+                         summary:local.map { String($0.summary.prefix(120)) } ?? category?.title ?? "附件消息",
+                         archived:true,bytes:index.chat_bytes)
+    }
+}
+
+extension ChatDatabase {
+    /// Only read an existing local copy when the cloud index still describes
+    /// the same record. Never fetch missing bodies or change read receipts.
+    func storageRows(_ index: HistoryIndex, me: String, filter: LocalSelection) throws -> [StoredRow] {
+        try index.messages.reversed().compactMap { entry in
+            try filter.cloudRow(entry,cached:row(entry.id),me:me)
+        }
+    }
 }
 
 /// Storage screens own their preview and cursor. Neither opening a management page nor following
@@ -120,8 +161,7 @@ final class StorageModel {
     func preview(_ scope: LocalSelection) {
         run {
             if self.cloud {
-                let query = HistoryScope(ids:scope.ids?.sorted(), peer:scope.ids == nil ? scope.peer : nil,
-                                         since:scope.ids == nil ? scope.since : nil, until:scope.ids == nil ? scope.until : nil)
+                let query = try scope.cloudScope()
                 let snapshot = try await self.desk.api.historyClear(query)
                 guard snapshot.count > 0 else { throw PaError.invalid("没有可清理的云端聊天记录") }
                 self.confirm = .cloud(snapshot,query)
@@ -164,12 +204,12 @@ final class StorageModel {
             await reload?()
         }
     }
-    func export() {
+    func export(selection: LocalSelection = LocalSelection()) {
         run {
             let desk = self.desk, db = desk.vault.chats, id = Wire.id()
             guard let drive = desk.driveKey else { throw PaError.invalid("等待云盘密钥授权") }
             let url = try desk.vault.files.backupURL(id)
-            let count = try await db.export(to:url,drive:drive)
+            let count = try await db.export(to:url,drive:drive,selection:selection)
             await self.refresh()
             self.notice = "已加密备份 \(count) 条记录"
             self.exported = self.files?.backups.first { $0.id == id }

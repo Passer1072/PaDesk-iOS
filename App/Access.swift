@@ -2,10 +2,6 @@ import Foundation
 import Observation
 import Security
 
-private struct TicketSession: Codable {
-    let origin, name, token, device: String
-}
-
 private enum Keyring {
     // Legacy entries had no authenticated origin. Never adopt them for a
     // manually entered server, even if the user types the same account name.
@@ -67,6 +63,39 @@ final class Access {
     private(set) var working = false
     private(set) var restored = false
     private(set) var offline = false
+    @ObservationIgnored private var currentTicket: TicketSession?
+    private(set) var remembered = false
+    private(set) var automatic = false
+    // This entry contains no username or ticket. Preserve an explicit opt-out
+    // across a cold launch even when no session exists in the keychain.
+    var loginDefaults: (remember:Bool, automatic:Bool) {
+        guard let origin else { return (true,true) }
+        let mode = UserDefaults.standard.string(forKey:"loginChoice." + origin.storageID)
+        return (mode != "forget",mode != "forget" && mode != "manual")
+    }
+
+    var savedLogin: String? { remembered ? currentTicket?.name : nil }
+    var savedLabel: String? { remembered ? currentTicket?.label : nil }
+
+    private func retain(_ ticket: TicketSession, for server: PaCoreOrigin, remember: Bool) throws {
+        try ticket.validate(on:server)
+        if remember { try Keyring.store(ticket, id:server.sessionID) }
+        else { try Keyring.clearSession(server) }
+        currentTicket = ticket
+        remembered = remember
+        automatic = remember && ticket.autoLogin
+        UserDefaults.standard.set(remember ? (automatic ? "auto" : "manual") : "forget",
+                                  forKey:"loginChoice." + server.storageID)
+    }
+
+    func loginPreference(remember: Bool, auto: Bool) throws {
+        guard let server = origin, var ticket = currentTicket, let desk,
+              ticket.device == desk.me.id, ticket.matches(desk.user.username,on:server)
+        else { throw PaError.noAccess }
+        ticket.automatic = remember && auto
+        ticket.label = desk.me.name
+        try retain(ticket,for:server,remember:remember)
+    }
     var notice: String?
     var viewer: Viewer?
     @ObservationIgnored private var auth: API?
@@ -93,7 +122,7 @@ final class Access {
         origin = nil
     }
 
-    func restore() async {
+    func restore(manualAccount: String? = nil, autoNext: Bool? = nil) async {
         guard !working, desk == nil, pending == nil else { return }
         working = true
         defer { working = false; restored = true }
@@ -102,16 +131,32 @@ final class Access {
             let server = try PaCoreOrigin(address)
             guard server.address == address else { throw PaError.mismatch }
             origin = server
-            guard let saved = try Keyring.read(TicketSession.self, id: server.sessionID) else { return }
-            guard saved.origin == server.address else { throw PaError.mismatch }
+            guard var saved = try Keyring.read(TicketSession.self, id: server.sessionID) else {
+                currentTicket = nil; remembered = false; automatic = false
+                if manualAccount != nil { notice = "登录已失效，请输入密码" }
+                return
+            }
+            try saved.validate(on:server)
+            currentTicket = saved
+            remembered = true
+            automatic = saved.autoLogin
+            if let manualAccount {
+                guard saved.matches(manualAccount,on:server) else { throw PaError.mismatch }
+            } else if !saved.autoLogin { return }
             let identity = try Keyring.identity(saved.name, on: server, create: false)
             let adapter = PaCoreHTTPS(origin: server)
             let api = try API(adapter).authenticated(saved.token)
             let current = try await api.me()
             try current.validate(name: saved.name, identity: identity)
             guard current.device.id == saved.device else { throw PaError.mismatch }
+            if let autoNext {
+                saved.automatic = autoNext
+                saved.label = current.device.name
+                try retain(saved,for:server,remember:true)
+            }
             try await install(current, api: api, adapter: adapter, identity: identity)
         } catch PaError.api(401, _) {
+            currentTicket = nil; remembered = false; automatic = false
             if let origin { try? Keyring.clearSession(origin) }
             notice = "请重新登录"
             offline = false
@@ -121,7 +166,7 @@ final class Access {
         }
     }
 
-    func submit(server: PaCoreOrigin, username: String, name: String, password: String, invite: String?) async {
+    func submit(server: PaCoreOrigin, username: String, name: String, password: String, invite: String?, remember: Bool, auto: Bool) async {
         guard !working, desk == nil, pending == nil, origin == server else { return }
         let username = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -138,8 +183,9 @@ final class Access {
             let api = try guest.authenticated(token)
             do {
                 try Keyring.store(server.address, id: "activeOrigin")
-                let ticket = TicketSession(origin: server.address, name: username, token: token, device: current.device.id)
-                try Keyring.store(ticket, id: server.sessionID)
+                let ticket = TicketSession(origin:server.address, name:username, token:token, device:current.device.id,
+                                           label:current.device.name, automatic:remember && auto)
+                try retain(ticket,for:server,remember:remember)
             } catch {
                 try? await api.logout()
                 throw error
@@ -263,6 +309,7 @@ final class Access {
         poll = nil
         viewer?.stop("已退出登录", exit:true)
         viewer = nil
+        if let desk { TaskAlerts.clear(scope:TaskAlerts.scope(desk)) }
         desk?.shutdown()
         desk = nil
         pending = nil
@@ -272,6 +319,7 @@ final class Access {
         pendingRecovery = false
         auth = nil
         http = nil
+        currentTicket = nil; remembered = false; automatic = false
         offline = false
         notice = expired ? "会话已失效，请重新登录" : nil
         if let origin {

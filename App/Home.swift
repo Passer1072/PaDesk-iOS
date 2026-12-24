@@ -11,16 +11,20 @@ struct Home: View {
     @State private var inbox: ImportBatch?
     @State private var inboxCount = 0
     @State private var quota = false
+    @State private var suite = PetiteClient()
+    private var pendingCount: Int {
+        desk.threads.reduce(0) { $0 + max(0,$1.unread) } + max(0,suite.count)
+    }
 
     var body: some View {
         @Bindable var access = access
         @Bindable var desk = desk
         TabView(selection: $tab) {
-            Conversations(desk: desk, showingDot: $showingDot, inboxCount: inboxCount) { readInbox(open: true) }
+            Conversations(desk: desk, showingDot: $showingDot, inboxCount: inboxCount, showInbox:{ readInbox(open: true) }, suite:suite)
                 .safeAreaInset(edge: .bottom) { if style.floatingTab && desk.selectedPeer == nil && !showingDot { Color.clear.frame(height: 76) } }
                 .toolbar(style.floatingTab ? .hidden : .visible, for: .tabBar)
                 .tabItem { Label("会话",systemImage:"bubble.left.and.bubble.right") }
-                .badge(desk.threads.reduce(0) { $0 + max(0,$1.unread) })
+                .badge(pendingCount)
                 .tag(Page.conversations)
             NavigationStack {
                 DriveView(desk: desk)
@@ -49,7 +53,7 @@ struct Home: View {
                 FloatingTabBar(
                     selection: $tab,
                     hidden: desk.selectedPeer != nil || showingDot,
-                    unread: desk.threads.reduce(0) { $0 + max(0, $1.unread) },
+                    unread: pendingCount,
                     activeJobs: desk.queue.jobs.filter(\.attention).count,
                     approvals: desk.approvals.count
                 )
@@ -62,6 +66,18 @@ struct Home: View {
             ViewerScreen(desk: desk, viewer: viewer)
         }
         .messageAlert($desk.alert)
+        .task(id:phase) {
+            guard phase == .active else { return }
+            let notices = TaskAlerts.scope(desk)
+            suite.noticeChanged = { [weak access, weak desk] delta in
+                guard let desk, access?.desk === desk else { return }
+                TaskAlerts.post(delta,scope:notices)
+            }
+            while !Task.isCancelled, access.desk === desk {
+                await suite.refresh(desk.api)
+                try? await Task.sleep(for:.seconds(4))
+            }
+        }
         .onChange(of: desk.queue.quotaFull) { _, full in if full { quota = true } }
         .alert("云盘空间不足", isPresented: $quota) {
             Button("管理云盘") {
@@ -93,8 +109,7 @@ private struct Conversations: View {
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var query = ""
     @State private var petite = false
-    @State private var suite = PetiteClient()
-    @Environment(\.scenePhase) private var phase
+    let suite: PetiteClient
     @State private var invite = false
     @State private var details: Device?
     @State private var managing: Device?
@@ -139,7 +154,7 @@ private struct Conversations: View {
                     }
                 }
                 if petite {
-                    PetiteSections(desk: desk, model: suite)
+                    PetiteSections(desk: desk, model: suite, search: query)
                 } else {
                 if let status = desk.status {
                     StatusLine(message: status) { Task { await desk.refresh() } }.listRowBackground(style.card)
@@ -189,14 +204,7 @@ private struct Conversations: View {
             }
             .listStyle(.insetGrouped).page(style, clear: true)
             .navigationTitle(petite ? "Petite" : "PaDesk")
-            .task(id: phase) {
-                guard phase == .active else { return }
-                while !Task.isCancelled {
-                    await suite.refresh(desk.api)
-                    try? await Task.sleep(for: .seconds(4))
-                }
-            }
-            .searchable(text: $query, prompt:"设备、好友或备注")
+            .searchable(text: $query, prompt:petite ? "筛选电脑或项目" : "设备、好友或备注")
             .refreshable {
                 await desk.refresh()
                 await suite.refresh(desk.api)
@@ -416,6 +424,11 @@ struct AccountView: View {
             Section("我的设备") { ForEach(devices) { deviceRow($0) } }
             Section {
                 Button { invite = true } label: { Label("邀请与好友",systemImage:"person.badge.plus") }
+                if desk.user.role == "owner" {
+                    NavigationLink { MemberQuotaView(desk: desk) } label: {
+                        Label("成员容量",systemImage:"person.2.badge.gearshape")
+                    }
+                }
                 NavigationLink { StorageView(desk: desk) } label: { Label("存储管理",systemImage:"internaldrive") }
                 NavigationLink { DiagnosticsView(desk:desk) } label: {
                     Label(desk.diagnostics.destination == nil ? "远程联调" : "远程联调 · 回传中", systemImage:"waveform.path.ecg")
@@ -423,6 +436,10 @@ struct AccountView: View {
                 if desk.user.history_sync == 1 {
                     NavigationLink { SecurityView(desk: desk) } label: { Label("账号安全",systemImage:"lock.shield") }
                 }
+                NavigationLink {
+                    Form { PetiteNotificationSettings() }.navigationTitle("任务提醒").page(style,clear:true)
+                } label: { Label("任务提醒",systemImage:"bell") }
+                NavigationLink { DeviceLoginSettings() } label: { Label("本机登录",systemImage:"key") }
                 NavigationLink { AppearanceView() } label: { Label("外观工坊",systemImage:"paintpalette") }
                 NavigationLink { ServicesView(desk:desk) } label: { Label("家庭服务",systemImage:"house") }
                 NavigationLink { About() } label: { Label("关于 PaDesk",systemImage:"info.circle") }

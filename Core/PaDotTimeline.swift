@@ -22,6 +22,44 @@ struct DotAnswer {
     }
 }
 
+// Only authenticated decision metadata from PaCore identifies an approval.
+// A model result, the source task or a quoted instruction is never a notice.
+extension DotMessage {
+    var approvalNotice: Bool {
+        role == "assistant" && task.decision_notice == true && task.decision_kind == "approval" &&
+            task.status == "waiting_answer" && task.decision_id?.isEmpty == false &&
+            !content.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+    }
+
+    var replyDecision: String? {
+        if task.decision_kind == "approval" && !approvalNotice { return nil }
+        return task.decision_id
+    }
+}
+
+struct DotApprovalTarget: Equatable {
+    let id: Int
+    let decision: String
+    let canApprove: Bool
+
+    init?(_ messages: [DotMessage]) {
+        var pending = Set<String>()
+        var notice: DotMessage?
+        for row in messages where row.task.status == "waiting_answer" {
+            guard let decision = row.task.decision_id, !decision.isEmpty else { continue }
+            pending.insert(decision)
+            if pending.count > 1 { return nil }
+            if row.approvalNotice { notice = row }
+        }
+        guard let row = notice, row.id > 0, let key = row.task.decision_id, let last = messages.last,
+              last.id == row.id || (last.role == "assistant" && last.task.approval_followup == row.id)
+        else { return nil }
+        id = row.id
+        decision = key
+        canApprove = row.task.can_approve == true
+    }
+}
+
 struct DotRoomIndex {
     struct Activity: Identifiable {
         let first, last: DotMessage
@@ -52,11 +90,13 @@ struct DotRoomIndex {
         let rows: [Activity]
     }
 
+    let approval: DotApprovalTarget?
     let activity, files: [Group]
     let latest, moments: Set<Int>
     let prompts: [String:String]
 
     init(_ messages: [DotMessage], calendar: Calendar = .current) {
+        approval = DotApprovalTarget(messages)
         var tasks: [String:Activity] = [:], drafts: [String:String] = [:]
         var times = Set<Int>()
         var previous: Date?

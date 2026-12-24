@@ -18,6 +18,19 @@ struct ChatRow: Codable, Equatable, Identifiable {
             || (body?.text.localizedCaseInsensitiveContains(query) ?? false)
             || (body?.quote?.localizedCaseInsensitiveContains(query) ?? false)
     }
+    // Only offer a user-confirmed browser action for one explicit web URL.
+    // Chat text, deep links and local file paths never become actions.
+    var browserLink: URL? {
+        guard !message.retracted, let body, body.kind == .text else { return nil }
+        let text = body.text.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard text.utf8.count <= 8192,
+              text.rangeOfCharacter(from:.whitespacesAndNewlines) == nil,
+              text.rangeOfCharacter(from:.controlCharacters) == nil, !text.contains("\\"),
+              let parts = URLComponents(string:text),
+              parts.scheme?.lowercased() == "https" || parts.scheme?.lowercased() == "http",
+              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil else { return nil }
+        return parts.url
+    }
 }
 
 struct LocalText: Codable, Identifiable {
@@ -48,6 +61,7 @@ final class History {
     @ObservationIgnored var onError: ((Error) -> Void)?
     private(set) var loading = false
     private(set) var loaded = false
+    private(set) var locallyCleared = false
     private(set) var hasEarlier = false
     private(set) var rows: [ChatRow] = []
     var notice: String?
@@ -80,6 +94,7 @@ final class History {
             let initial = !loaded
             let generation = await vault.chats.generation
             let boundary = try await vault.chats.clearedThrough(peer.id)
+            locallyCleared = boundary > 0
             let local = try await vault.chats.page(peer: peer.id, before: before)
             if !local.rows.isEmpty {
                 try display(local.rows)
@@ -176,6 +191,18 @@ final class History {
             try Task.checkCancellation()
             try display(changed)
         } catch { if !Task.isCancelled { onError?(error) } }
+    }
+
+    func restoreCloudHistory() async {
+        guard !loading && locallyCleared else { return }
+        loading = true
+        do {
+            try await vault.chats.allowCloudRestore(peer.id)
+            locallyCleared = false
+            loaded = false
+            loading = false
+            await load()
+        } catch { loading = false; notice = friendly(error) }
     }
 
     func searchLocal() async {

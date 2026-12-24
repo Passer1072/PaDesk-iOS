@@ -115,6 +115,20 @@ final class Viewer: Identifiable {
     var profileWidth = 1280
     var profileFPS = 12
     var quality = 62
+    var automaticQuality = false
+    @ObservationIgnored private var adaptation = ViewerAdaptation()
+
+    func applyPreset(_ preset: ViewerPreset) {
+        let settings = preset.settings(video: video != nil)
+        profileWidth = settings.width
+        profileFPS = settings.fps
+        quality = settings.quality
+    }
+    func setAdaptive(_ enabled: Bool) {
+        automaticQuality = enabled
+        adaptation = ViewerAdaptation()
+        if enabled { applyPreset(.balanced) }
+    }
 
     init(desk: Desk, peer: Device, control: Bool) throws {
         guard desk.online, desk.peers[peer.id]?.public_key == peer.public_key,
@@ -781,9 +795,8 @@ final class Viewer: Identifiable {
         releaseFocus()
         detachVideo()
         if notify { command(["t":"fallback","format":"jpeg-v1"]) }
-        profileWidth = 1280
-        profileFPS = 12
-        quality = 62
+        applyPreset(.balanced)
+        adaptation = ViewerAdaptation()
     }
 
     private func listen(_ link: RTCLine) {
@@ -956,6 +969,12 @@ final class Viewer: Identifiable {
                     trace("remote_fps", ms:Int(average.rounded()))
                     sampleStart = now
                     sampleFrames = 0
+                }
+                if automaticQuality && !viaHome && !viaTURN && !recovering && dimensions.width > 0,
+                   let preset = adaptation.sample(now:now,rtt:rtt,jitter:video == nil ? 0 : jitter,
+                                                  dropped:video == nil ? 0 : dropped,buffer:video == nil ? 0 : bufferedMS) {
+                    applyPreset(preset)
+                    profile()
                 }
                 if video != nil { reportVideo(frames) }
                 frames = 0

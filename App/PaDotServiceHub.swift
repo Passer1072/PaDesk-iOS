@@ -14,10 +14,72 @@ struct DotServiceHub: View {
                     DotServiceEditor(model:model,keys:true)
                 } label: { Label("模型服务密钥",systemImage:"key") }
                 NavigationLink {
-                    DotServiceEditor(model:model,keys:false)
-                } label: { Label("独立版 Petite 配对",systemImage:"folder.badge.person.crop") }
+                    DotSuiteProjects(model:model)
+                } label: { Label("Petite 项目",systemImage:"folder.badge.person.crop") }
             }.listRowBackground(style.card)
         }.page(style).navigationTitle("服务授权")
+    }
+}
+
+struct DotSuiteProjects: View {
+    let model: DotSession
+    @Environment(\.deskStyle) private var style
+    @State private var directory: DotSuiteDirectory?
+    @State private var loading = false
+    @State private var request = UUID()
+
+    var body: some View {
+        List {
+            Section {
+                Text("同账号已批准的电脑自动互通，无需配对。PaDot 会根据任务和当前会话选择项目，只在项目所属电脑在线时执行。")
+                    .font(.footnote).foregroundStyle(style.muted)
+                if let hosts = directory?.computers {
+                    if hosts.isEmpty {
+                        Text("请先在 Windows 或 Linux 电脑登录同一账号并完成设备审批。")
+                    }
+                } else if loading {
+                    ProgressView("正在获取电脑和项目…")
+                } else {
+                    Button("暂时无法确认电脑状态，点此重试") { request = UUID() }
+                }
+            }.listRowBackground(style.card)
+            ForEach(directory?.computers ?? []) { host in
+                Section {
+                    HStack {
+                        Label { Text(verbatim:host.name) } icon: { Image(systemName:"desktopcomputer") }
+                        Spacer()
+                        Text(verbatim:host.platform).foregroundStyle(style.muted)
+                        Text(host.online ? "在线" : "离线").foregroundStyle(host.online ? style.good : style.muted)
+                    }.font(.subheadline.bold())
+                    if host.projects.isEmpty {
+                        Text("请在这台电脑切换到 Petite，添加本机项目。").font(.footnote).foregroundStyle(style.muted)
+                    }
+                    ForEach(host.projects) { project in
+                        Label { Text(verbatim:project.name) } icon: { Image(systemName:"folder") }
+                    }
+                }.listRowBackground(style.card)
+            }
+            Section("兼容旧版") {
+                NavigationLink("独立版 Petite 配对与授权") { DotServiceEditor(model:model,keys:false) }
+            }.listRowBackground(style.card)
+        }
+        .page(style).navigationTitle("Petite 项目")
+        .toolbar {
+            ToolbarItem(placement:.topBarTrailing) {
+                Button { request = UUID() } label: { Image(systemName:"arrow.clockwise").iconButton("刷新电脑和项目") }
+                    .disabled(loading)
+            }
+        }
+        .task(id:request) {
+            let ticket = request
+            loading = true
+            directory = nil
+            let result = try? await model.api.dotSuiteDirectory()
+            guard !Task.isCancelled, model.active, ticket == request else { return }
+            directory = result
+            loading = false
+        }
+        .privacySensitive()
     }
 }
 
@@ -123,6 +185,10 @@ private struct DotServiceEditor: View {
             ForEach(model.projects) { project in
                 VStack(alignment:.leading,spacing:8) {
                     Text(verbatim:project.caption)
+                    if let host = project.device_id { Text(verbatim:host).font(.caption).foregroundStyle(style.muted) }
+                    if project.revision != nil {
+                        NavigationLink("编辑项目授权") { DotPolicyEditor(model:model,project:project) }
+                    }
                     Button("断开项目",role:.destructive) {
                         removal = Removal(title:"断开项目？",detail:project.name + " 的待执行步骤将取消，进行中的操作请在原电脑核实。") {
                             try await model.api.dotUnbind(project)

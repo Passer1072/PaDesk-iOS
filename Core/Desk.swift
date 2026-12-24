@@ -122,7 +122,7 @@ final class Desk {
         unlock = account.unlock
         user = account.user
         self.api = api
-        padot = account.user.padot_v1 == 1 && account.device.active ? DotSession(api:api) : nil
+        padot = account.user.padot_v1 == 1 && account.device.active ? DotSession(api:api, storageKey:"padot.thread.\(account.user.id)") : nil
         self.identity = identity
         self.vault = vault
         historySync = HistorySync(api: api, store:vault.chats)

@@ -1,161 +1,26 @@
 import SwiftUI
-import Observation
 import UserNotifications
-
-@MainActor @Observable final class PetiteClient {
-    typealias Workspace = PetiteWorkspace
-    var state: Workspace?
-    var inbox: Workspace.Inbox?
-    var apiMode = false
-    var showSettings = false
-    private var noticeIds: Set<String>?
-    var computer = ""
-    var project = ""
-    var session = ""
-    var drafts: [String:String] = [:]
-    var turnDrafts: [String:PetiteDraft] = [:]
-    var selectedThread: Workspace.Thread? { current?.sessions.first { $0.id == session } }
-    var turn: PetiteDraft {
-        get { turnDrafts[key] ?? PetiteDraft() }
-        set { turnDrafts[key] = newValue.empty ? nil : newValue }
-    }
-    var issue: String?
-    var viewing: String?
-    private var refreshGeneration = 0
-    var messages: [Workspace.Message] = []
-    var position: [String:Int] = [:]
-    var more = false
-    var requesting = false
-    var openJob: String?
-    private var revision = 0
-    private var retries: [String:(String,String)] = [:]
-    private var prior: [String:String] = [:]
-    private var noticeInitialized = false
-    var pc: Workspace.Computer? { state?.computers.first { $0.id == computer } }
-    var current: Workspace.Project? { pc?.projects.first { $0.id == project } }
-    var key: String { [computer,project,session].joined(separator:" ") }
-    var context: [String:String] {
-        var info = ["app":"petite"]
-        if !computer.isEmpty { info["device_id"] = computer }
-        if !project.isEmpty { info["project_id"] = project }
-        if !session.isEmpty { info["session_id"] = session }
-        return info
-    }
-    var count: Int { inbox?.pending ?? state?.tasks.filter(\.pending).count ?? 0 }
-    func choose(_ device: String, _ proj: String = "", _ thread: String = "") {
-        revision += 1
-        apiMode = false; computer = device; project = proj; session = thread
-        messages = []; more = false; issue = nil; openJob = nil
-    }
-    func refresh(_ api: API) async {
-        refreshGeneration += 1
-        let ticket = refreshGeneration
-        do {
-            let data: Workspace = try await api.call("GET","/suite/state")
-            try Task.checkCancellation()
-            let feed: Workspace.Inbox = try await api.call("GET","/suite/inbox")
-            try Task.checkCancellation()
-            guard ticket == refreshGeneration else { return }
-            if let seen = noticeIds, feed.items.contains(where:{ !seen.contains($0.id) && $0.kind == "agent" }) {
-                let center = UNUserNotificationCenter.current()
-                if await center.notificationSettings().authorizationStatus == .authorized {
-                    let content = UNMutableNotificationContent()
-                    content.title = "PaDot"; content.body = "有新的任务结果或待决定事项"
-                    try? await center.add(UNNotificationRequest(identifier:"padot-work", content:content, trigger:nil))
-                }
-            }
-            noticeIds = Set(feed.items.map(\.id))
-            inbox = feed
-            let fingerprint: (Workspace.Job) -> String = { $0.status + ":" + $0.question_id }
-            if noticeInitialized {
-                for job in data.tasks where prior[job.id] != fingerprint(job) && (job.pending || job.finished) {
-                    if prior[job.id] == nil && job.finished { continue }
-                    let center = UNUserNotificationCenter.current()
-                    if await center.notificationSettings().authorizationStatus == .authorized {
-                        let content = UNMutableNotificationContent()
-                        content.title = "PaDot"
-                        content.body = job.pending ? "有一项操作需要你决定" : "一项电脑任务已有结果"
-                        try? await center.add(UNNotificationRequest(identifier:"petite-" + job.id,content:content,trigger:nil))
-                    }
-                }
-            }
-            prior = Dictionary(data.tasks.map { ($0.id,fingerprint($0)) },uniquingKeysWith:{ _,new in new })
-            noticeInitialized = true
-            guard ticket == refreshGeneration else { return }
-            state = data
-            if pc?.api_inference_v1 != true { apiMode = false }
-            if pc == nil { choose(data.computers.first(where: \.online)?.id ?? data.computers.first?.id ?? "") }
-            else if !project.isEmpty && current == nil { choose(computer) }
-        } catch is CancellationError {} catch { if !Task.isCancelled { issue = error.localizedDescription } }
-    }
-    func history(_ api: API, earlier: Bool = false) async {
-        guard !session.isEmpty else { return }
-        revision += 1
-        let version = revision
-        let recent = messages.isEmpty ? position[key] : nil
-        let before = earlier ? (messages.first?.id ?? 0) : (recent.map { $0 + 24 } ?? 0)
-        var url = URLComponents()
-        url.path = "/suite/history"
-        url.queryItems = [URLQueryItem(name:"device_id",value:computer),URLQueryItem(name:"project_id",value:project),
-                          URLQueryItem(name:"session_id",value:session),URLQueryItem(name:"before",value:String(before))]
-        guard let path = url.string else { return }
-        do {
-            let page: Workspace.History = try await api.call("GET",path)
-            guard revision == version else { return }
-            if let recent,!earlier,!page.messages.contains(where:{ $0.id == recent }) {
-                position[key] = nil
-                await history(api)
-                return
-            }
-            messages = page.messages + (earlier ? messages : [])
-            more = page.more
-        } catch { if revision == version { issue = error.localizedDescription } }
-    }
-    func send(_ api: API) async {
-        struct Accepted: Decodable { let task_id: String }
-        let draftKey = key, raw = drafts[draftKey,default:""].trimmingCharacters(in:.whitespacesAndNewlines)
-        let draft = turn, body = raw.isEmpty ? "请查看附件" : raw
-        guard !requesting, (!raw.isEmpty || !(draft.attachments ?? []).isEmpty), pc?.online == true, current != nil else { return }
-        guard draft.empty || (pc?.petite_v2 == true && !apiMode) else { issue = "请选择支持附件和引用的原机 CLI。"; return }
-        guard body.utf8.count <= 32000 else { issue = "请将本轮输入缩短至 32 KB 以内。"; return }
-        requesting = true; issue = nil
-        defer { requesting = false }
-        let mode = apiMode && pc?.api_inference_v1 == true ? "api" : "cli"
-        do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            let fingerprint = mode + "|" + Crypto.digest(Data(body.utf8)) + "|" + Crypto.digest(try encoder.encode(draft))
-            let client = retries[draftKey].flatMap { $0.0 == fingerprint ? $0.1 : nil } ?? Wire.id()
-            retries[draftKey] = (fingerprint,client)
-            let request = PetiteTask(client_id:client,device_id:computer,project_id:project,session_id:session,
-                                     execution_mode:mode,text:body,extras:draft.empty ? nil : draft)
-            let accepted: Accepted = try await api.post("/suite/tasks",request)
-            retries[draftKey] = nil
-            if drafts[draftKey]?.trimmingCharacters(in:.whitespacesAndNewlines) == raw { drafts[draftKey] = nil }
-            if turnDrafts[draftKey] == draft { turnDrafts[draftKey] = nil }
-            if draftKey == key { apiMode = false; openJob = accepted.task_id }
-            await refresh(api)
-        } catch { issue = error.localizedDescription }
-    }
-    func act(_ job: Workspace.Job, _ api: API, answer: String? = nil, answers: [String:String]? = nil) async {
-        guard !requesting else { return }
-        requesting = true; issue = nil
-        defer { requesting = false }
-        do {
-            if let answer {
-                let data = PetiteAnswer(task_id:job.id,question_id:job.question_id,text:answer,answers:answers)
-                try await api.action("/suite/answer",data)
-            } else { try await api.action("/suite/cancel",["task_id":job.id]) }
-            await refresh(api)
-        } catch { issue = error.localizedDescription }
-    }
-}
 
 struct PetiteSections: View {
     let desk: Desk
     @Bindable var model: PetiteClient
+    var search = ""
+    private var term: String { search.trimmingCharacters(in:.whitespacesAndNewlines) }
+    private func matches(_ host: PetiteWorkspace.Computer) -> Bool {
+        term.isEmpty || host.name.localizedCaseInsensitiveContains(term) || host.platform.localizedCaseInsensitiveContains(term)
+    }
+    private func projects(_ host: PetiteWorkspace.Computer) -> [PetiteWorkspace.Project] {
+        if matches(host) { return host.projects }
+        return host.projects.filter { $0.name.localizedCaseInsensitiveContains(term) }
+    }
+    private var available: [PetiteWorkspace.Computer] {
+        (model.state?.computers ?? []).filter { matches($0) || !projects($0).isEmpty }
+    }
     @State private var chat = false
     @State private var tools = false
+    @State private var activity = false
+    @State private var filter: PetiteWorkspace.TaskFilter = .all
+    @State private var query = ""
     @Environment(\.deskStyle) private var style
     var body: some View {
         Section("我的电脑") {
@@ -166,11 +31,14 @@ struct PetiteSections: View {
                         PetiteSettings(api:desk.api,client:model,state:state,device:model.computer)
                     }
                 }
+            Button("PaDot · 任务动态",systemImage:"tray.full") { activity = true }
+                .sheet(isPresented:$activity) { PetiteActivity(api:desk.api,model:model) }
             if model.state == nil { ProgressView() }
             else if model.state?.computers.isEmpty == true { Text("请先在电脑上登录 PaDesk 并添加项目。") }
+            if !term.isEmpty && available.isEmpty { Text("没有匹配的电脑或项目").foregroundStyle(style.muted) }
             ScrollView(.horizontal,showsIndicators:false) {
                 HStack {
-                    ForEach(model.state?.computers ?? []) { host in
+                    ForEach(available) { host in
                         Button {
                             model.choose(host.id)
                         } label: {
@@ -185,78 +53,128 @@ struct PetiteSections: View {
             if let pc = model.pc {
                 if !pc.online { Text("电脑离线，可查看已同步记录。新任务不会排队。").font(.footnote) }
                 if pc.projects.isEmpty { Text("请在这台电脑的 Petite 中选择本机项目。").foregroundStyle(style.muted) }
-                ForEach(pc.projects) { p in
+                ForEach(projects(pc)) { p in
                     Button { model.choose(pc.id,p.id) } label: {
                         Label(p.name,systemImage:p.id == model.project ? "folder.fill" : "folder")
                     }.buttonStyle(.plain)
                 }
             }
         }
-        if let p = model.current {
+        .sheet(isPresented:$chat) { PetiteRoom(desk:desk,model:model) }
+        if let p = model.current, let pc = model.pc, projects(pc).contains(where:{ $0.id == p.id }) {
             Section(p.name) {
                 Button("新会话",systemImage:"square.and.pencil") { model.choose(model.computer,p.id); chat = true }
-                    .sheet(isPresented:$chat) { PetiteRoom(desk:desk,model:model) }
+                if p.sessions.count > 4 || !query.isEmpty {
+                    TextField("筛选会话名称",text:$query).autocorrectionDisabled()
+                }
                 if model.pc?.petite_v2 == true && model.pc?.online == true {
                     Button("项目工具",systemImage:"slider.horizontal.below.rectangle") { tools = true }
                         .sheet(isPresented:$tools) {
                             PetiteTools(model:model,api:desk.api,onSession:{ chat = true })
                         }
                 }
-                ForEach(p.sessions) { t in
-                    Button {
-                        model.choose(model.computer,p.id,t.id)
+                let matching = p.sessions.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }
+                let ordered = matching.filter { $0.pinned == true } + matching.filter { $0.pinned != true }
+                if !query.isEmpty && matching.isEmpty { Text("没有匹配的会话").foregroundStyle(style.muted) }
+                ForEach(ordered) { t in
+                    PetiteThreadRow(model:model,api:desk.api,host:pc,project:p.id,thread:t) {
                         chat = true
-                    } label: {
-                        Label(t.title.isEmpty ? "未命名会话" : t.title,systemImage:model.session == t.id ? "checkmark.bubble.fill" : "bubble.left")
-                    }.buttonStyle(.plain)
+                    }.id([pc.id,p.id,t.id])
                 }
             }
         }
         if let issue = model.issue { Text(verbatim:issue).foregroundStyle(.red) }
         Section("任务与待决策事项") {
-            ForEach(model.state?.tasks.filter { $0.device_id == model.computer } ?? []) { job in
-                PetiteJobRow(job:job,model:model,api:desk.api).id(job.id + job.question_id)
-            }
+            PetiteTaskList(api:desk.api,model:model,project:"",filter:$filter) { chat = true }
         }
+        .onChange(of:[model.computer,model.project]) { _,_ in query = ""; filter = .all }
     }
 }
 struct PetiteJobRow: View {
     let job: PetiteWorkspace.Job
     let model: PetiteClient
     let api: API
+    var inline: PetiteWorkspace.Message? = nil
+    var opened: (() -> Void)? = nil
+    private var host: PetiteWorkspace.Computer? { model.state?.computers.first { $0.id == job.device_id } }
+    private var projectName: String? { host?.projects.first { $0.id == job.project_id }?.name }
+    private var target: PetiteWorkspace.Thread? { model.state?.target(of:job) }
+    private var canSteer: Bool { job.canSteer && target != nil && host?.supports("sessions.steer") == true }
+    @State private var preserving = false
+    private var hasSteps: Bool {
+        inline?.trace?.contains(where:PetiteReplies.isStep) == true
+    }
+    private var showResult: Bool {
+        guard !job.result.isEmpty else { return false }
+        guard let inline else { return true }
+        if job.status == "done" { return false }
+        if job.status != "executing" { return inline.text != job.result }
+        return inline.text.isEmpty && inline.trace?.contains(where:{ $0.text == job.result }) != true
+    }
     @State private var stopping = false
     @State private var showTrace = false
     @State private var steer = false
     var body: some View {
         VStack(alignment:.leading,spacing:8) {
-            Text(job.text).font(.headline)
+            if inline == nil {
+                let source = [host?.name,projectName,target?.title,job.execution_mode == "api" ? "账号 API" : nil,
+                              job.temporary ? "临时会话" : nil].compactMap { $0 }.filter { !$0.isEmpty }
+                Text(verbatim:source.joined(separator:" · ")).font(.caption).foregroundStyle(.secondary)
+                Text(verbatim:job.text).font(.headline).textSelection(.enabled)
+                if let quote = job.extras?.quote {
+                    Text(verbatim:quote.text).font(.footnote).lineLimit(3).foregroundStyle(.secondary)
+                        .padding(.leading,8).overlay(alignment:.leading) { Capsule().fill(.secondary).frame(width:2) }
+                }
+                if let stamp = job.updated_at {
+                    Text(Date(timeIntervalSince1970:Double(stamp)),format:.dateTime.month().day().hour().minute()).font(.caption2)
+                }
+            }
             Text(DotTask.label(job.status)).font(.caption).foregroundStyle(.secondary)
-            if !job.result.isEmpty { Text(verbatim:job.result).textSelection(.enabled) }
-            if let files = job.extras?.attachments { PetiteAttachments(files:files) }
-            if model.state?.computers.first(where:{ $0.id == job.device_id })?.petite_v2 == true {
-                HStack {
-                    Button("工作过程",systemImage:"list.bullet") { showTrace = true }
-                        .sheet(isPresented:$showTrace) { PetiteTimeline(api:api,model:model,id:job.id) }
-                    if job.status == "executing" && !job.session_id.isEmpty && model.session == job.session_id &&
-                        model.project == job.project_id && model.computer == job.device_id && model.pc?.supports("sessions.steer") == true {
-                        Button("调整方向") { steer = true }
-                            .sheet(isPresented:$steer) { PetiteTools(model:model,api:api,steer:job.id) }
+            if showResult {
+                if job.status == "done" { DotAnswerView(job.result) }
+                else { Text(verbatim:job.result).textSelection(.enabled) }
+            }
+            if inline == nil, let files = job.extras?.attachments { PetiteAttachments(files:files) }
+            if inline == nil, let opened, target != nil {
+                Button("打开会话",systemImage:"bubble.left") {
+                    guard model.state?.target(of:job) != nil else { return }
+                    if model.computer != job.device_id || model.project != job.project_id || model.session != job.session_id {
+                        model.choose(job.device_id,job.project_id,job.session_id)
                     }
+                    opened()
                 }.buttonStyle(.borderless)
             }
+            if host?.petite_v2 == true {
+                HStack {
+                    if !hasSteps {
+                        Button("工作过程",systemImage:"list.bullet") { showTrace = true }
+                    }
+                    if canSteer {
+                        Button("调整方向") { steer = true }
+                            .sheet(isPresented:$steer) { PetiteSteering(model:model,api:api,task:job) }
+                    }
+                }.buttonStyle(.borderless)
+                    .sheet(isPresented:$showTrace) { PetiteTimeline(api:api,model:model,id:job.id) }
+            }
             if job.temporary {
-                Button("保留为长期会话") { Task {
-                    do { try await api.action("/suite/keep",["task_id":job.id]); await model.refresh(api) }
-                    catch { model.issue = error.localizedDescription }
-                }}.buttonStyle(.borderless)
+                Button("保留为长期会话") {
+                    preserving = true
+                    Task {
+                        defer { preserving = false }
+                        do { try await api.action("/suite/keep",["task_id":job.id]); await model.refresh(api) }
+                        catch { model.issue = error.localizedDescription }
+                    }
+                }.buttonStyle(.borderless).disabled(preserving)
             }
             if job.pending {
                 PetiteAnswerForm(form:job.decision,detail:job.result,legacyApproval:true) { text, answers in
                     await model.act(job,api,answer:text,answers:answers)
-                }.disabled(model.requesting)
-            } else if !job.finished {
+                }.id(job.question_id).disabled(model.requesting)
+            }
+            if job.cancellable {
                 Button("取消任务",role:.destructive) { stopping = true }.buttonStyle(.borderless)
-                    .confirmationDialog("取消这项任务？",isPresented:$stopping) {
+                    .disabled(model.requesting)
+                    .confirmationDialog("取消这项任务？",isPresented:$stopping,titleVisibility:.visible) {
                         Button("取消任务",role:.destructive) { Task { await model.act(job,api) } }
                     }
             }
@@ -275,16 +193,28 @@ private struct PetiteSettings: View {
     @State private var monthly = ""
     @State private var perTask = ""
     @State private var provider = "codex"
-    @State private var name = ""
-    @State private var effort = ""
+    @State private var models: PetiteFields = [:]
+    @State private var revision: Int?
+    @State private var resetRequested = false
+    @State private var catalog: [PetiteFields] = []
+    @State private var loadingModels = false
+    @State private var modelTicket = 0
     @State private var busy = false
     @State private var errorText = ""
-    var scope: [String:PetiteValue] {
-        var values = state.settings["defaults"]?.map ?? [:]
-        if local { values.merge(state.settings["overrides"]?.map[device]?.map ?? [:],uniquingKeysWith:{_,new in new}) }
-        return values
+    private var scope: PetiteFields { state.preferences(for:local ? device : nil) }
+    private var computer: PetiteWorkspace.Computer? { client.state?.computers.first { $0.id == device } }
+    private var choice: PetiteFields { (models[provider] ?? scope["models"]?.map[provider])?.map ?? [:] }
+    private func field(_ key: String) -> Binding<String> {
+        Binding(get:{ choice.string(key) },set:{ value in
+            var row = choice
+            row[key] = .string(value)
+            if key == "model" { row["effort"] = .string("") }
+            models[provider] = .object(row)
+        })
     }
     func reload() {
+        models = [:]; catalog = []; modelTicket += 1; loadingModels = false
+        revision = state.revision; errorText = ""
         let limits = (local ? state.settings["overrides"]?.map[device] : state.settings["defaults"])?.map ?? [:]
         monthly = PetiteAllowance.display(limits["apiMonthlyMicros"])
         perTask = PetiteAllowance.display(limits["apiTaskMicros"])
@@ -293,16 +223,60 @@ private struct PetiteSettings: View {
         if case .number(let n) = scope["retentionHours"] ?? state.settings["temporary_hours"] ?? .number(24) {
             hours = Int(min(168,max(1,n)))
         }
-        model()
     }
-    func model() {
-        let m = scope["models"]?.map[provider]?.map
-        name = m?["model"]?.value ?? ""; effort = m?["effort"]?.value ?? ""
+    private func fetchModels() {
+        guard !loadingModels, let computer, client.computer == device else { return }
+        let selected = provider, project = client.project
+        modelTicket += 1
+        let ticket = modelTicket
+        loadingModels = true; errorText = ""
+        Task {
+            defer { if ticket == modelTicket { loadingModels = false } }
+            do {
+                let request = try PetiteCommand(host:computer,project:project,session:"",method:"models.list",
+                                                params:["provider":.string(selected)])
+                let result = try await api.performPetite(request)
+                guard ticket == modelTicket, selected == provider, client.computer == device, client.project == project else { return }
+                catalog = result.rows("models")
+                if catalog.isEmpty { errorText = "原机尚未报告模型，可以手动填写。" }
+            } catch { if ticket == modelTicket { errorText = error.localizedDescription } }
+        }
+    }
+    @ViewBuilder private var modelFields: some View {
+        if let computer, computer.supports("models.list"), !client.project.isEmpty,
+           computer.providers?.contains(where:{ $0.id == provider && $0.available }) == true {
+            Button("从「" + computer.name + "」读取可用模型",systemImage:"arrow.clockwise") { fetchModels() }
+                .disabled(loadingModels)
+            if loadingModels { ProgressView() }
+        }
+        if !catalog.isEmpty {
+            Menu("选择模型") {
+                ForEach(catalog.indices,id:\.self) { index in
+                    let row = catalog[index]
+                    Button(row.string("displayName").isEmpty ? row.string("model") : row.string("displayName")) {
+                        field("model").wrappedValue = row.string("model")
+                    }
+                }
+            }
+        }
+        TextField("模型，留空跟随 CLI",text:field("model")).textInputAutocapitalization(.never).autocorrectionDisabled()
+        if provider == "codex" {
+            if let levels = catalog.first(where:{ $0.string("model") == choice.string("model") })?.strings("levels"), !levels.isEmpty {
+                Menu("选择思考强度") {
+                    ForEach(levels,id:\.self) { level in Button(level) { field("effort").wrappedValue = level } }
+                }
+            }
+            TextField("推理强度，留空跟随 CLI",text:field("effort")).textInputAutocapitalization(.never).autocorrectionDisabled()
+        }
     }
     func save(reset:Bool = false) async {
         struct Update: Encodable { let settings:[String:PetiteValue]; let revision:Int }
         struct Ack: Decodable { let revision:Int }
         guard !busy else { return }
+        guard revision == state.revision, client.state?.revision == revision else {
+            errorText = "其他设备已更新设置，请重新载入。"
+            return
+        }
         busy = true
         defer { busy = false }
         var next = state.settings
@@ -314,9 +288,21 @@ private struct PetiteSettings: View {
                 pref["apiTaskMicros"] = try PetiteAllowance.parse(perTask)
             } catch { errorText = error.localizedDescription; return }
         }
-        var models = pref["models"]?.map ?? [:]
-        models[provider] = .object(["model":.string(name),"effort":.string(provider == "codex" ? effort : "")])
-        pref["models"] = .object(models)
+        var nextModels = pref["models"]?.map ?? [:]
+        if !reset {
+            for (id,entry) in models {
+                var value = entry.map
+                for key in ["model","effort"] {
+                    let raw = value.string(key).trimmingCharacters(in:.whitespacesAndNewlines)
+                    guard raw.utf8.count <= 256, raw.rangeOfCharacter(from:.controlCharacters) == nil else {
+                        errorText = "模型或思考强度格式不正确。"; return
+                    }
+                    value[key] = .string(id == "codex" || key == "model" ? raw : "")
+                }
+                nextModels[id] = .object(value)
+            }
+        }
+        if !nextModels.isEmpty { pref["models"] = .object(nextModels) }
         pref["preferredProvider"] = .string(provider)
         pref["retentionHours"] = .number(Double(hours))
         if local {
@@ -336,7 +322,16 @@ private struct PetiteSettings: View {
             Form {
                 Section("适用范围") {
                     Toggle("仅这台电脑", isOn:$local).disabled(device.isEmpty)
-                    if local { Button("恢复账号默认值") { Task { await save(reset:true) } } }
+                    if local {
+                        Text(verbatim:computer?.name ?? device)
+                        if state.settings["overrides"]?.map[device] != nil {
+                            Button("恢复账号默认值") { resetRequested = true }
+                                .confirmationDialog("清除此电脑的独立设置，恢复账号默认值？",isPresented:$resetRequested,titleVisibility:.visible) {
+                                    Button("恢复默认值") { Task { await save(reset:true) } }
+                                    Button("取消",role:.cancel) {}
+                                }
+                        }
+                    }
                 }
                 Section("订阅 CLI") {
                     Picker("执行器",selection:$provider) {
@@ -344,8 +339,7 @@ private struct PetiteSettings: View {
                         Text("Antigravity").tag("antigravity")
                         Text("Gemini").tag("gemini")
                     }
-                    TextField("模型，留空跟随 CLI",text:$name).textInputAutocapitalization(.never)
-                    if provider == "codex" { TextField("推理强度",text:$effort).textInputAutocapitalization(.never) }
+                    modelFields
                 }
                 Section("临时会话") { Stepper("保留 \(hours) 小时",value:$hours,in:1...168) }
                 Section {
@@ -357,14 +351,16 @@ private struct PetiteSettings: View {
                     }
                 } header: { Text("每台电脑的 API 预算（美元）") }
                   footer: { Text("留空跟随上级，0 停用 API。仍受账号总预算限制。订阅 CLI 不计入。") }
-                Button("允许任务提醒") { Task {
-                    _ = try? await UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound,.badge])
-                }}
+                PetiteNotificationSettings()
+                if revision != nil && revision != state.revision {
+                    Button("载入其他设备的新设置") { reload() }
+                }
                 if !errorText.isEmpty { Text(errorText).foregroundStyle(.red) }
             }
-            .onAppear { reload() }
+            .disabled(busy)
+            .onAppear { if revision == nil { reload() } }
             .onChange(of:local) { _,_ in reload() }
-            .onChange(of:provider) { _,_ in model() }
+            .onChange(of:provider) { _,_ in catalog = []; modelTicket += 1; loadingModels = false }
             .navigationTitle("Petite 设置")
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) { Button("取消") { dismiss() } }
@@ -380,12 +376,19 @@ struct PetiteDecisionRow: View {
     var didSend: () -> Void = {}
     @State private var issue = ""
     @State private var clientID = Wire.id()
+    @State private var lastReply = ""
+    @State private var lastAnswers: [String:String]?
     var body: some View {
         VStack(alignment:.leading,spacing:8) {
             Text(verbatim:item.text).textSelection(.enabled)
             PetiteAnswerForm(form:item.decision,detail:item.text,legacyApproval:item.kind == "petite") { text,answers in
                 struct Receipt: Decodable { let task_id:String }
                 do {
+                    if text != lastReply || answers != lastAnswers {
+                        clientID = Wire.id()
+                        lastReply = text
+                        lastAnswers = answers
+                    }
                     let payload = PetiteDotAnswer(client_id:clientID,thread_id:item.thread_id,reply_to:item.decision_id,text:text,answers:answers)
                     let _: Receipt = try await api.post("/padot/messages",payload)
                     await client.refresh(api)

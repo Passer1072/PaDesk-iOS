@@ -95,7 +95,8 @@ struct PetiteAttachments: View {
         ForEach(files.indices,id:\.self) { i in
             let file = files[i]
             HStack {
-                if let bytes = file.preview, let thumb = UIImage(data:bytes) {
+                if let bytes = file.preview, let pixels = PetitePicture.thumbnail(bytes,edge:720) {
+                    let thumb = UIImage(cgImage:pixels)
                     Button { image = thumb } label: {
                         Image(uiImage:thumb).resizable().scaledToFit().frame(maxWidth:108,maxHeight:100)
                             .clipShape(RoundedRectangle(cornerRadius:10))
@@ -123,13 +124,15 @@ struct PetiteAttachments: View {
 
 struct PetiteStep: View {
     let step: PetiteTrace
+    var expanded: Binding<Bool>? = nil
+    @State private var localOpen = false
     var label: String {
         if let title = step.title, !title.isEmpty { return title }
         if let status = step.status { return DotTask.label(status) }
         return step.kind
     }
     var body: some View {
-        DisclosureGroup {
+        DisclosureGroup(isExpanded:expanded ?? $localOpen) {
             if let text = step.text, !text.isEmpty {
                 Text(verbatim:text).font(.system(.caption,design:.monospaced)).textSelection(.enabled)
                     .frame(maxWidth:.infinity,alignment:.leading)
@@ -152,6 +155,8 @@ struct PetiteTimeline: View {
     let id: String
     @Environment(\.dismiss) private var dismiss
     @Environment(\.deskStyle) private var style
+    @Environment(\.scenePhase) private var phase
+    @State private var after = 0
     @State private var events: [PetiteTrace] = []
     @State private var issue = ""
     @State private var retry = 0
@@ -161,21 +166,28 @@ struct PetiteTimeline: View {
         defer { loading = false }
         do {
             while !Task.isCancelled {
-                let after = events.last?.id ?? 0
+                let previous = after
                 let path = "/suite/timeline?task_id=\(id)&after=\(after)"
                 let page: PetiteTracePage = try await api.call("GET",path)
-                events.append(contentsOf:page.events.filter { ($0.id ?? 0) > after })
+                try Task.checkCancellation()
+                // Consume transport-only events too, so an all-delta page
+                // advances the cursor without rendering raw reply fragments.
+                for event in page.events.sorted(by:{ ($0.id ?? 0) < ($1.id ?? 0) }) {
+                    guard let sequence = event.id, sequence > after else { continue }
+                    after = sequence
+                    if PetiteReplies.isStep(event) { events.append(event) }
+                }
                 if events.count > 400 { events.removeFirst(events.count-400) }
-                if page.more && !page.events.isEmpty { continue }
+                if page.more && after > previous { continue }
                 if model.state?.tasks.first(where:{ $0.id == id })?.finished != false { break }
                 try await Task.sleep(for:.seconds(2))
             }
-        } catch is CancellationError {} catch { issue = error.localizedDescription }
+        } catch is CancellationError {} catch { if !Task.isCancelled { issue = error.localizedDescription } }
     }
     var body: some View {
         NavigationStack {
             List {
-                ForEach(events.indices,id:\.self) { i in PetiteStep(step:events[i]) }
+                ForEach(events,id:\.id) { event in PetiteStep(step:event) }
                 if loading { ProgressView() }
                 else if !issue.isEmpty {
                     Text(verbatim:issue).foregroundStyle(.secondary)
@@ -183,7 +195,9 @@ struct PetiteTimeline: View {
                 } else if events.isEmpty { Text("暂无进度") }
             }.page(style).navigationTitle("工作过程").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement:.confirmationAction) { Button("关闭") { dismiss() } } }
-                .task(id:retry) { await load() }
+                .task(id:phase == .active ? retry : nil) {
+                    if phase == .active { await load() }
+                }
         }
     }
 }

@@ -120,12 +120,17 @@ struct PetiteDraft: Encodable, Equatable {
     var quote: PetiteQuote?
     var attachments: [PetiteUpload]?
     var empty: Bool { provider == nil && model == nil && effort == nil && quote == nil && (attachments ?? []).isEmpty }
+    mutating func resetModel() {
+        provider = nil; model = nil; effort = nil
+    }
     mutating func append(_ pending: [PetiteUpload]) throws {
         let files = (attachments ?? []) + pending
         guard files.count <= 8, files.reduce(0,{ $0 + $1.data.count }) <= 2_000_000 else {
             throw PaError.invalid("每轮最多 8 个附件，合计最多 2 MB。较大文件请在项目电脑上添加。")
         }
-        guard files.allSatisfy({ !$0.data.isEmpty && !$0.name.isEmpty && $0.name.utf8.count <= 512 &&
+        guard files.allSatisfy({ !$0.data.isEmpty && !$0.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty &&
+            ![".",".."].contains($0.name) && $0.name.utf8.count <= 512 && $0.mime.utf8.count <= 160 &&
+            $0.mime.rangeOfCharacter(from:.controlCharacters) == nil &&
             $0.name.rangeOfCharacter(from:CharacterSet(charactersIn:"/\\:").union(.controlCharacters)) == nil }) else {
             throw PaError.invalid("文件为空或文件名无效。")
         }
@@ -152,13 +157,56 @@ struct PetiteDotAnswer: Encodable {
 struct PetiteCommand: Encodable {
     let device_id, project_id, session_id, method, client_id: String
     let params: [String:PetiteValue]
+
+    // Safe to repeat on demand. Never replay a write or compact/steer command.
+    static let reads: Set<String> = ["files.list","files.read","changes.list","changes.preview",
+        "sessions.search","sessions.context","models.list","notes.list","instructions.list",
+        "plugins.list","workbench.summary"]
+    static let writes: Set<String> = ["sessions.rename","sessions.pin","sessions.archive","sessions.compact",
+                                       "sessions.fork","sessions.steer","notes.save"]
+
+    static func check(_ method: String, params: PetiteFields) throws {
+        func require(_ key: String,_ limit: Int) throws {
+            let value = params.string(key)
+            if value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || value.utf8.count > limit || value.contains("\0") {
+                throw PaError.invalid("请填写有效内容，长度不能超过 \(limit) 字节。")
+            }
+        }
+        switch method {
+        case "sessions.rename","sessions.fork":
+            if method == "sessions.rename" || params["title"] != nil { try require("title",512) }
+        case "sessions.search": try require("query",1024)
+        case "sessions.steer":
+            try require("taskId",128)
+            try require("text",32000)
+        case "sessions.pin":
+            guard case .bool = params["pinned"] else { throw PaError.invalid("缺少置顶状态。") }
+        case "sessions.archive":
+            guard params.yes("archived") else { throw PaError.invalid("请在原机恢复归档会话。") }
+        case "models.list": try require("provider",128)
+        case "notes.save":
+            try require("title",512)
+            try require("text",65536)
+        case "files.list","files.read","changes.preview":
+            if method == "changes.preview" { try require("taskId",128) }
+            let path = params.string("path")
+            if method == "files.list" && path.isEmpty { break }
+            try require("path",2048)
+            guard !path.contains("\\"), !path.contains(":"),
+                  !path.split(separator:"/",omittingEmptySubsequences:false).contains(where:{ $0.isEmpty || $0 == "." || $0 == ".." })
+            else { throw PaError.invalid("请选择项目目录中的文件。") }
+        default: break
+        }
+    }
     init(host: PetiteWorkspace.Computer, project: String, session: String, method: String, params: [String:PetiteValue]) throws {
         let inSession = method.hasPrefix("sessions.") && method != "sessions.search"
-        guard host.supports(method), let p = host.projects.first(where: { $0.id == project }),
+        guard Self.reads.contains(method) || Self.writes.contains(method),
+              host.supports(method), let p = host.projects.first(where: { $0.id == project }),
               !inSession || p.sessions.contains(where: { $0.id == session }),
               params["sessionId"] == nil, params["projectId"] == nil else {
             throw PaError.invalid("当前原机、项目或会话不支持这项操作。")
         }
+        try Self.check(method,params:params)
         device_id = host.id
         project_id = project
         session_id = inSession ? session : ""

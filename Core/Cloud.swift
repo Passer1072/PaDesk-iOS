@@ -7,11 +7,13 @@ final class Cloud {
         let id = Wire.id()
         let selection: CleanupSelection
         let snapshot: CleanupPreview
+        let completedUploads: Set<String>
     }
     @ObservationIgnored private let desk: Desk
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var visible: Set<String> = []
     @ObservationIgnored private var readers: [String:Task<Void,Never>] = [:]
+    @ObservationIgnored private var searching = false
     private(set) var page: DrivePage?
     private(set) var rows: [Transfer] = []
     private(set) var entries: [String:DriveItem] = [:]
@@ -23,7 +25,10 @@ final class Cloud {
     var confirmation: Confirmation?
     var notice: String?
 
-    init(_ desk: Desk) { self.desk = desk }
+    init(_ desk: Desk, scope: DriveScope = .all) {
+        self.desk = desk
+        self.scope = scope
+    }
 
     func open(_ scope: DriveScope) async {
         generation += 1
@@ -76,18 +81,34 @@ final class Cloud {
         if active { visible.insert(id); pump() }
         else {
             visible.remove(id)
-            readers[id]?.cancel()
+            if !searching { readers[id]?.cancel() }
         }
     }
 
     func retry(_ id: String) { failures[id] = nil; pump() }
+
+    // A filter can hide rows before their appearance callbacks run. Only an
+    // explicit search should read metadata for offscreen, already loaded rows.
+    // It never fetches another page, starts a download, or marks a chat read.
+    func searchLoaded(_ enabled: Bool) {
+        searching = enabled
+        if enabled { pump() }
+        else {
+            for (id, reader) in readers where !visible.contains(id) { reader.cancel() }
+        }
+    }
+    var hasPendingMetadata: Bool {
+        desk.driveKey != nil && rows.contains {
+            $0.has_entry == true && entries[$0.id] == nil && failures[$0.id] == nil
+        }
+    }
 
     /// Metadata is decrypted only on demand, with no speculative crawl of the user's archive.
     func pump() {
         guard let key = desk.driveKey else { return }
         let revision = generation
         let api = desk.api
-        for row in rows where visible.contains(row.id) && row.has_entry == true {
+        for row in rows where (searching || visible.contains(row.id)) && row.has_entry == true {
             let id = row.id
             guard readers.count < 4 else { break }
             guard readers[id] == nil, entries[id] == nil, failures[id] == nil else { continue }
@@ -142,10 +163,19 @@ final class Cloud {
         confirmation = nil
         defer { cleaning = false }
         do {
+            // A scoped operation covers more than the currently visible page.
+            // Capture already committed uploads before requesting the preview.
+            // Do not mark a newly completed or direct-only transfer afterwards.
+            let completed = Set(desk.queue.jobs.compactMap { job -> String? in
+                guard case .scope(let scope) = selection, job.canRemoveArchive(sender:desk.me.id)
+                else { return nil }
+                let standalone = job.ticket.sender == job.ticket.recipient
+                return scope == .all || scope == (standalone ? .drive : .chat) ? job.id : nil
+            })
             let snapshot = try await desk.api.previewCleanup(selection)
             guard snapshot.count > 0, !snapshot.code.isEmpty else { notice = "没有可清理的文件"; return }
             guard snapshot.bytes >= 0, snapshot.expires_at > Wire.now else { throw PaError.mismatch }
-            confirmation = Confirmation(selection: selection, snapshot: snapshot)
+            confirmation = Confirmation(selection: selection, snapshot: snapshot, completedUploads:completed)
         } catch { notice = friendly(error); desk.handle(error, visible: false) }
     }
     func confirm(_ plan: Confirmation) async {
@@ -163,7 +193,11 @@ final class Cloud {
                 // The list can be paginated. Close even in-memory senders whose
                 // rows weren't loaded. This never deletes a local packet.
                 if scope == .all || scope == .chat { desk.queue.direct?.forgetSent() }
-                // Only mark known rows in this snapshot. Never delete any local packet.
+                for job in desk.queue.jobs where plan.completedUploads.contains(job.id) {
+                    job.archiveRemoved = true
+                }
+                // Include known upload reservations and downloaded copies from
+                // the displayed page. Never delete any local packet.
                 for row in rows where scope == .all || (scope == .uploads && row.state == "uploading")
                     || (scope == .chat && row.standalone == false) || (scope == .drive && row.standalone == true) {
                     desk.queue.direct?.forget(row.id)

@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum DotPanel: String, Identifiable {
-    case choices, usage, economy, schedules, services, email, threads
+    case choices, usage, economy, schedules, services, email, threads, configuration
     var id: String { rawValue }
 }
 
@@ -45,7 +45,9 @@ struct DotAnswerView: View {
     let original: String
     let answer: DotAnswer
     let markdown: DotMarkdown
-    init(_ value: String) {
+    private let ownMenu: Bool
+    init(_ value: String, ownMenu: Bool = true) {
+        self.ownMenu = ownMenu
         original = value
         let split = DotAnswer(value)
         answer = split
@@ -53,6 +55,15 @@ struct DotAnswerView: View {
     }
 
     var body: some View {
+        if ownMenu {
+            answerBody.contextMenu {
+                Button("复制原文",systemImage:"doc.on.doc") {
+                    UIPasteboard.general.setItems([["public.utf8-plain-text":original]],options:[.localOnly:true])
+                }
+            }
+        } else { answerBody }
+    }
+    private var answerBody: some View {
         VStack(alignment:.leading,spacing:6) {
             ForEach(markdown.blocks.indices,id:\.self) { i in
                 let block = markdown.blocks[i]
@@ -67,15 +78,13 @@ struct DotAnswerView: View {
                         .foregroundStyle(style.muted).frame(minHeight:36)
                 }
             }
-        }.contextMenu {
-            Button("复制原文",systemImage:"doc.on.doc") {
-                UIPasteboard.general.setItems([["public.utf8-plain-text":original]],options:[.localOnly:true])
-            }
         }
     }
 
     @ViewBuilder private func line(_ block: DotMarkdown.Block) -> some View {
-        if block.kind == .code {
+        if case .table(let table) = block.kind {
+            tableView(table)
+        } else if block.kind == .code {
             let text = block.runs.map(\.text).joined()
             VStack(alignment:.trailing,spacing:4) {
                 Button("复制代码",systemImage:"doc.on.doc") {
@@ -87,6 +96,54 @@ struct DotAnswerView: View {
             prose(block)
         }
     }
+    // Use stable row and column indices. Updating the trailing cell while
+    // streaming must not replace the scroll view or reset its horizontal offset.
+    @ScaledMetric(relativeTo:.body) private var cellUnit: CGFloat = 8
+    private func tableView(_ table: DotMarkdown.Table) -> some View {
+        let widths = table.columns.indices.map { c -> CGFloat in
+            var units = 10
+            for row in table.rows.prefix(12) {
+                var length = 0
+                for span in row[c] {
+                    for scalar in span.text.unicodeScalars {
+                        length += scalar.isASCII ? 1 : 2
+                        if length >= 28 { return cellUnit * 28 }
+                    }
+                }
+                units = max(units,length)
+            }
+            return cellUnit * CGFloat(units)
+        }
+        return ScrollView(.horizontal) {
+            Grid(alignment:.leading,horizontalSpacing:0,verticalSpacing:0) {
+                ForEach(table.rows.indices,id:\.self) { r in
+                    GridRow {
+                        ForEach(table.columns.indices,id:\.self) { c in
+                            tableCell(table.rows[r][c],column:table.columns[c],width:widths[c],header:r == 0)
+                        }
+                    }
+                    .background(r == 0 ? style.selected : style.card.opacity(r.isMultiple(of:2) ? 0.5 : 0.1))
+                    .overlay(alignment:.bottom) { Rectangle().fill(style.line).frame(height:1) }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius:8))
+            .overlay { RoundedRectangle(cornerRadius:8).stroke(style.lineHi,lineWidth:1) }
+            .padding(.bottom,4)
+        }
+    }
+
+    private func tableCell(_ runs: [DotMarkdown.Span], column: DotMarkdown.Table.Column,
+                           width: CGFloat, header: Bool) -> some View {
+        let alignment: TextAlignment = column == .center ? .center : (column == .right ? .trailing : .leading)
+        let position: Alignment = column == .center ? .center : (column == .right ? .trailing : .leading)
+        return Text(render(runs)).font(header ? .subheadline.bold() : .subheadline)
+            .foregroundStyle(header ? style.accent : style.ink)
+            .multilineTextAlignment(alignment).fixedSize(horizontal:false,vertical:true)
+            .frame(width:width,alignment:position).padding(.horizontal,9).padding(.vertical,7)
+            .textSelection(.enabled)
+            .accessibilityAddTraits(header ? .isHeader : [])
+    }
+
     private func prose(_ block: DotMarkdown.Block) -> some View {
         HStack(alignment:.firstTextBaseline,spacing:7) {
             switch block.kind {
@@ -96,7 +153,7 @@ struct DotAnswerView: View {
                 Text(verbatim:index + ".").monospacedDigit().foregroundStyle(style.accent)
             default: EmptyView()
             }
-            Text(render(block)).textSelection(.enabled)
+            Text(render(block.runs)).textSelection(.enabled)
                 .font(block.kind == .title ? .headline : .body)
                 .foregroundStyle(block.kind == .quote ? style.muted : style.ink)
                 .padding(.leading,block.kind == .quote ? 10 : 0)
@@ -107,16 +164,17 @@ struct DotAnswerView: View {
 
     }
 
-    private func render(_ block: DotMarkdown.Block) -> AttributedString {
+    private func render(_ runs: [DotMarkdown.Span]) -> AttributedString {
         var result = AttributedString("")
-        for run in block.runs {
+        for run in runs {
             var span = AttributedString(run.style == .citation ? "〔" + run.text + "〕" : run.text)
             switch run.style {
             case .plain: break
             case .strong: span.font = Font.body.bold()
+            case .emphasis: span.font = Font.body.italic()
             case .code:
                 span.font = Font.system(.callout,design:.monospaced)
-                if block.kind != .code { span.backgroundColor = style.cardHi }
+                span.backgroundColor = style.cardHi
             case .citation:
                 span.font = Font.caption.bold()
                 span.foregroundColor = style.accent
@@ -157,6 +215,7 @@ struct DotDock: View {
                     if tab == .preferences {
                         option("会话管理","bubble.left.and.bubble.right",.threads)
                         option("模型与预设","slider.horizontal.3",.choices)
+                        option("PaDot 设置","gearshape",.configuration)
                         option("服务授权","person.badge.key",.services)
                         option("Token 与费用","chart.bar",.economy)
                         option("用量与并发","gauge.with.dots.needle.33percent",.usage)
@@ -191,7 +250,7 @@ struct DotDock: View {
                             tile(icon:symbol(file),title:file.name,detail:sizeText(file.size),
                                  stamp:row.stamp,failed:false)
                         }.buttonStyle(.plain).disabled(busy)
-                        .accessibilityHint("存储到文件")
+                        .accessibilityHint(file.previewable ? "查看图片" : "存储到文件")
                         Divider()
                     }
                 }
@@ -214,7 +273,7 @@ struct DotDock: View {
         let icon = task.artifacts.first.map(symbol) ?? (task.reference_name != nil ? "folder" :
                       (task.status == "done" ? "sparkles" : "clock"))
         let detail = row.detail
-        let text = DotTask.label(task.status) + (detail.isEmpty ? "" : " · " + detail)
+        let text = task.statusText + (detail.isEmpty ? "" : " · " + detail)
         Button { locate(row.first.id) } label: {
             tile(icon:icon,title:row.title,detail:text,stamp:row.stamp,failed:task.status == "failed")
         }.buttonStyle(.plain).accessibilityHint("定位到对话中的任务")

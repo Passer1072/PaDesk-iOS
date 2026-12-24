@@ -33,7 +33,7 @@ struct DotPreferenceView: View {
                 } header: {
                     Text(verbatim:profile.provider)
                 } footer: {
-                    Text("切换预设会重置手动选择。补充任务沿用原任务的设置。")
+                    Text("切换预设会重置手动选择，已提交的任务沿用原设置。")
                 }.listRowBackground(style.card)
                 Button("保存选择") {
                     saving = true
@@ -87,12 +87,13 @@ struct DotPreferenceView: View {
     }
 }
 
-private struct DotCatalogView: View {
+struct DotCatalogView: View {
     let api: API
     let provider: String
     let inherited: String
     @Binding var catalog: DotModels?
     @Binding var choice: String
+    var inheritLabel = "跟随预设"
     @Environment(\.deskStyle) private var style
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scene
@@ -115,15 +116,15 @@ private struct DotCatalogView: View {
                         }
                     }.font(.caption).foregroundStyle(style.muted)
                 }
-                if query.isEmpty {
+                if query.isEmpty && !inheritLabel.isEmpty {
                     Button { choice = ""; dismiss() } label: {
                         HStack {
-                            Text("跟随预设")
+                            Text(verbatim:inheritLabel)
                             Text(verbatim:inherited).font(.caption).foregroundStyle(style.muted)
                             Spacer()
                             if choice.isEmpty { Image(systemName:"checkmark").foregroundStyle(style.accent) }
                         }.frame(minHeight:40)
-                    }.disabled(catalog?.row(provider,id:inherited)?.selectable != true || loading)
+                    }.disabled((!inherited.isEmpty && catalog?.row(provider,id:inherited)?.selectable != true) || loading)
                 }
             } header: { Text(verbatim:provider) }.listRowBackground(style.card)
             Section {
@@ -136,6 +137,7 @@ private struct DotCatalogView: View {
         .page(style)
         .searchable(text:$query,prompt:"搜索模型名称")
         .navigationTitle("选择模型")
+        .task { if catalog == nil { await refresh(force:false) } }
         .refreshable { await refresh() }
         .onChange(of:scene) { _, phase in
             if phase == .active { Task { await refresh(force:false) } }
@@ -184,13 +186,14 @@ struct DotUsageView: View {
     @State private var profile: DotProfile?
     @State private var monthly = ""
     @State private var taskLimit = ""
+    @State private var concurrency = 0
     @State private var busy = false
     @State private var changed = false
     @State private var confirmation: DotBudget?
     @State private var error: String?
     private var proposal: DotBudget? {
         guard let profile, let m = DotBudget.parse(monthly), let t = DotBudget.parse(taskLimit) else { return nil }
-        return DotBudget(revision:profile.revision, monthly_micros:m, task_micros:t)
+        return DotBudget(revision:profile.revision, monthly_micros:m, task_micros:t, concurrency:profile.concurrency == nil ? nil : concurrency)
     }
 
     var body: some View {
@@ -207,12 +210,16 @@ struct DotUsageView: View {
                     Section {
                         amount("每月",value:$monthly)
                         amount("单任务",value:$taskLimit)
+                        if profile.concurrency != nil {
+                            Stepper("子代理并发上限  \(concurrency)",value:$concurrency,in:0...32)
+                            if concurrency == 0 { Text("将暂停派发新子代理").font(.footnote).foregroundStyle(style.warning) }
+                        }
                         if let draft = proposal {
                             if draft.monthly_micros == 0 || draft.task_micros == 0 {
                                 Text("任一项为 0 将暂停新付费请求").font(.caption).foregroundStyle(style.warning)
                             }
-                            Button("保存预算") { confirmation = draft }
-                                .disabled(draft.monthly_micros == profile.monthly_micros && draft.task_micros == profile.task_micros)
+                            Button("保存预算与并发") { confirmation = draft }
+                                .disabled(draft.monthly_micros == profile.monthly_micros && draft.task_micros == profile.task_micros && draft.concurrency == profile.concurrency)
                         } else {
                             Text("请输入 0 至 100 万的金额，最多 6 位小数。").font(.caption).foregroundStyle(style.warning)
                         }
@@ -225,7 +232,7 @@ struct DotUsageView: View {
                 }
                 Section {
                     LabeledContent("执行中",value:"\(u.running) / \(u.concurrency)")
-                    LabeledContent("排队中",value:"\(u.queued)")
+                    LabeledContent("后台待处理",value:"\(u.queued)")
                 }.listRowBackground(style.card)
             } else if error == nil { ProgressView() }
         }.page(style).navigationTitle("用量与并发").task { await load() }
@@ -234,12 +241,13 @@ struct DotUsageView: View {
         .toolbar { ToolbarItem(placement:.primaryAction) {
             Button("刷新",systemImage:"arrow.clockwise") { Task { await load() } }.disabled(busy)
         }}
-        .alert("确认更改账号预算？",isPresented:Binding(get:{ confirmation != nil },set:{ if !$0 { confirmation = nil } }),
+        .alert("确认更改账号预算与并发？",isPresented:Binding(get:{ confirmation != nil },set:{ if !$0 { confirmation = nil } }),
                presenting:confirmation) { value in
             Button("取消",role:.cancel) {}
             Button("确认") { Task { await save(value) } }
         } message: { value in
-            Text("每月 \(money(value.monthly_micros))，单任务 \(money(value.task_micros))。新预算会同步至其他设备，已发出的请求仍可能计费。")
+            Text("每月 \(money(value.monthly_micros))，单任务 \(money(value.task_micros))。" +
+                 (value.concurrency.map { "子代理并发上限 \($0)。" } ?? "") + "设置会同步至其他设备，已发出的请求仍可能计费。")
         }
         .alert("预算已更新",isPresented:$changed) { Button("好",role:.cancel) {} }
     }
@@ -256,6 +264,7 @@ struct DotUsageView: View {
         profile = p
         monthly = DotBudget.display(p.monthly_micros)
         taskLimit = DotBudget.display(p.task_micros)
+        concurrency = p.concurrency ?? 0
     }
     private func load() async {
         guard !busy else { return }
