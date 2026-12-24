@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   ios:
-    if: github.event.repository.private == true && github.repository == 'Passer1072/PaDesk-iOS' && github.ref == 'refs/heads/main'
+    if: github.repository == 'Passer1072/PaDesk-iOS' && github.ref == 'refs/heads/main'
     runs-on: macos-26
     timeout-minutes: 16
     defaults:
@@ -61,12 +61,11 @@ jobs:
           for archive in PaDesk-*.ipa; do unzip -tq "$archive"; done
           shasum -a 256 PaDesk-*.ipa > SHA256SUMS
           cat SHA256SUMS
-      - name: Stage private draft without using Actions artifact storage
+      - name: Stage draft release without using Actions artifact storage
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]]
           version="$(sed -n "s/^    MARKETING_VERSION: '\\([0-9.]*\\)'/\\1/p" project.yml)"
           [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
           gh release create "v$version-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" out/PaDesk-*.ipa out/SHA256SUMS \

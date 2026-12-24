@@ -60,7 +60,7 @@ bash scripts/build-ipa.sh             # 主应用，.build/standard/PaDesk-stand
 bash scripts/build-ipa.sh --share     # 含系统分享，.build/share/PaDesk-share.ipa
 ~~~
 
-私有仓库的授权维护者也可在 Actions 里手动启动 PaDesk iOS 工作流，默认只构建主应用，勾选 share 可包含分享扩展。工作流只接受私有仓库 main 分支手动触发，以当前仓库的 contents 写权限创建私有草稿，免用 Actions 制品存储。构建不需要 Apple 账号。运行前请核验分支、提交，以及私有 macOS 构建的剩余额度。`--prepared` 仅适用于已带有两个依赖 ZIP、标准版 Xcode 工程及校验表的离线包。
+授权维护者也可在 Actions 里手动启动 PaDesk iOS 工作流，默认只构建主应用，勾选 share 可包含分享扩展。工作流只接受本仓库 main 分支手动触发，以当前仓库的 contents 写权限创建草稿 Release，免用 Actions 制品存储。构建不需要 Apple 账号。运行前请核验分支和提交。`--prepared` 仅适用于已带有两个依赖 ZIP、标准版 Xcode 工程及校验表的离线包。
 
 这两种 IPA 都仅带本地 ad hoc 签名，需要重新签名方可安装。先用主应用版验证登录和文件归档。需要接收系统分享时再启用分享扩展版。不要在两次安装之间更换开发团队或故意随机化 Bundle ID，避免设备密钥无法访问。
 
